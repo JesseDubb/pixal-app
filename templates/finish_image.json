@@ -1,0 +1,24 @@
+{
+ "fin:img": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "example-source.png"
+  },
+  "_meta": {
+   "title": "Load Source Image"
+  }
+ },
+ "fin:save": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "fin:img",
+    0
+   ],
+   "filename_prefix": "pixal_dm/finished"
+  },
+  "_meta": {
+   "title": "Save Image"
+  }
+ }
+}

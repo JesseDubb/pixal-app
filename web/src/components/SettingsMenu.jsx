@@ -1,0 +1,2471 @@
+// SettingsMenu.jsx — seven tabs (General / Image / Video / Models / Chat /
+// Network / About). The model decisions used to share one Models tab until it grew too
+// crowded to scan, so the choosing split by medium; the
+// Models tab that came back (9.30) is the other half of that story — the
+// library and per-checkpoint assets, grouped by family. Controls auto-save.
+// Two presentations, same content: `docked` (default path on wide viewports)
+// fills the dock lane beside the rail as a sibling surface card — non-modal,
+// so the theme toggle previews against the live chat; the fallback is the old
+// bottom-left floating panel budding off the rail's settings button.
+// Local-first: everything persists to pixal_dm/config.json via /api/settings.
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Check, DesktopTower, Envelope, Eye, EyeSlash, FolderOpen, LockKey, Moon, Plus, Sun, ArrowSquareOut, X } from "@phosphor-icons/react";
+import { FONT, W, TYPE, SPACE, RADIUS, HEIGHT, MOTION, SHADOW, OVERLAY } from "../lib/design-tokens.js";
+import { Btn } from "../lib/Btn.jsx";
+import { Lockup } from "../lib/Lockup.jsx";
+import { ModalShell, OverlayMotionStyle } from "../lib/ModalShell.jsx";
+import { Picker } from "../lib/Picker.jsx";
+import { Chip } from "../lib/Chip.jsx";
+import { SegmentedControl } from "../lib/SegmentedControl.jsx";
+import { Switch } from "../lib/Switch.jsx";
+import { ComfyWordmark, LightricksMark, MiniMaxMark, NvidiaMark, TailscaleMark } from "../lib/BrandMarks.jsx";
+import { InfoTip } from "./InfoTip.jsx";
+import { Bar, LineGhost, PickerGhost, SegGhost, SkeletonStyle, SwitchGhost, ValueGhost } from "./Skeleton.jsx";
+import { familyName, prettyModel, prettyTemplate } from "../lib/names.js";
+import { useGpu, useStore } from "../store.js";
+import { SettingsWorkspace } from "./SettingsWorkspace.jsx";
+import { NetworkLink, useNetworkSettings } from "./NetworkSettings.jsx";
+import { SETTINGS, settingId } from "../lib/settings-layout.js";
+import { textOf } from "../lib/settings-search.js";
+import { ModelAssetSettings } from "./ModelAssetSettings.jsx";
+import { familyAssetProfiles, mergeModelPreferences } from "../lib/model-assets.js";
+import { Disclosure } from "../lib/Disclosure.jsx";
+import { activateLicence, deactivateLicence, extensions as listExtensions, subscribe } from "../transport.js";
+import { licenceLine, unlockLabel } from "../lib/productions.js";
+
+const MONO = "ui-monospace, Consolas, monospace";
+
+// NVIDIA's #76B900, always on: the NVIDIA logo in its full colour accent.
+// These marks say WHOSE technology an option is, which is the one
+// thing a name like "Model" or "Ultra" never told you; that is not selection
+// state, so it does not dim when the segment is unselected. The segmented
+// control hands its icons a `size`, which is all either mark needs.
+const NvidiaAccent = ({ size }) => <NvidiaMark size={size} active />;
+
+// Must match server.py's LTX25_UPSCALE_MODE exactly - it is the stored value,
+// not a display string, and the wire has not changed.
+const LTX25_VIDEO_MODE = "LTX 2.5 2x";
+const VSR_DEFAULT_MODE = "VSR High";
+// The workspace owns page chrome, search and the reading rhythm. Controls
+// keep the shared rail height; rows may grow when labels need another line.
+
+// ── loading: ghosts, not guesses ─────────────────────────────────────────
+// Twelve slots below start empty and land together from /api/settings (the
+// twelfth, `upd`, is About's update check). A control whose options or
+// stored value are still in flight renders a ghost of its FINAL size -
+// SegGhost is the pill-selector capsule and PickerGhost the value pill, both
+// HEIGHT.rail, SwitchGhost the 42x16 toggle track - so the panel's scrollHeight is identical before and after the
+// fetches land and nothing below a ghost ever moves. The swap is
+// px-ghost-in: opacity only, never a height animation (DESIGN.md §5). And a
+// segment row never shows a DEFAULTED selection while its stored value is
+// in flight - Explicit content lit on "auto" with "on" stored was the lie
+// that started this. Where only a value is late - the detected card, the
+// installed counts - the value ghosts and the label stays.
+// tests/test_settings_loading.py holds all of it.
+
+// A native <select> with 62 optgrouped options renders as an OS list: no search,
+// no breathing room, and styled by the platform rather than the app. This is the
+// same scroll-and-pick shape the model and LoRA browsers use - filter on top,
+// grouped rows with real vertical rhythm, the scale as a chip rather than more
+// text run into the name.
+const ScrollPicker = ({ value, options, placeholder, onPick, emptyLabel = "None",
+                        required = false, className }) => (
+  <div className={className}>
+    <Picker hug label={placeholder || "Choose a model"} value={value}
+      placeholder={placeholder}
+      options={[
+        ...(!required ? [{ id: "", label: emptyLabel }] : []),
+        ...options.map((item) => ({
+          id: item.name, label: item.label + (item.badge ? ` · ${item.badge}` : ""),
+          description: item.title || (item.name !== item.label ? item.name : undefined),
+          group: item.group,
+        })),
+      ]}
+      onChange={onPick} />
+  </div>
+);
+
+// One edit-lane option (9.29), in the shared Picker's shape (9.73): `id` is
+// the raw build name the pick posts, `label` the product name plus what the
+// build weighs on disk in MotionDirector's GB format. A build heavier than
+// the detected card says so on the description line - Picker rows have no
+// per-row tooltip, and the filter searches label + description, so the
+// warning rides there (9.70's chips move). One honest line, advisory only:
+// no badge, no colour, no block. The render-time butler prices the real fit;
+// a null detected_gb or an unknown size says nothing at all. `group` folders
+// the row under a family name (9.44): the whole-frame lane lists Qwen and
+// Klein builds together, and the family is the level someone actually
+// chooses at.
+const editLaneOptions = (list, detectedGb, group) => (list || []).map((e) => {
+  const gb = e.size ? e.size / 1e9 : 0;
+  const heavy = gb > 0 && detectedGb > 0 && gb > detectedGb;
+  return {
+    id: e.name,
+    label: `${prettyModel(e.name)}${gb ? ` · ${gb.toFixed(1)} GB` : ""}`,
+    ...(heavy
+      ? { description: `larger than this card's ${Math.round(detectedGb)} GB — it will offload and run slowly` }
+      : {}),
+    ...(group ? { group } : {}),
+  };
+});
+// 9.91: one H3 slot's picker options. "Automatic" leads and names what it
+// currently resolves to - the row never hides the actual answer, because
+// naming one build while loading another is the bug these rows exist to
+// end. The installed candidates follow, a hybrid in both rows. A pick
+// whose file left the catalog stays listed, marked as missing: the render
+// lanes run Automatic over it, and the row says so rather than silently
+// showing a name that does nothing.
+const h3LaneOptions = (h3, lane) => {
+  const side = (h3 && h3[lane]) || {};
+  const stored = (h3 && h3[lane === "ref" ? "ref_model" : "fl_model"]) || "";
+  const resolved = side.resolved;
+  const options = [{
+    id: "",
+    label: resolved ? `Automatic — ${resolved.label}` : "Automatic",
+  }];
+  (side.options || []).forEach((o) => options.push({ id: o.rel, label: o.label }));
+  if (side.stale && stored) {
+    const stem = stored.split("\\").pop().replace(/\.safetensors$/i, "");
+    options.push({ id: stored, label: `${stem} — missing, running Automatic` });
+  }
+  return options;
+};
+// 9.94: the H3 text encoder row's picker options, the 9.91 shape. Automatic
+// leads and names the 32B it resolves to - with what it weighs, because the
+// row is a VRAM control and the size is the point, not decoration. The
+// offerable pairs follow (the payload only lists a pair when BOTH its files
+// resolve), each naming its own cost. A pick whose files left stays listed,
+// marked as missing: the render lanes run Automatic over it, and the row
+// says so rather than silently showing a name that does nothing.
+const h3EncoderOptions = (h3) => {
+  const row = (h3 && h3.encoder) || {};
+  const stored = (h3 && h3.text_encoder) || "";
+  const gb = (size) => (size ? ` · ${(size / 1e9).toFixed(1)} GB` : "");
+  const auto = row.automatic || {};
+  const options = [{
+    id: "",
+    label: `Automatic — ${auto.label || "Qwen3-VL 32B"}${gb(auto.size)}`,
+  }];
+  (row.options || []).forEach((o) =>
+    options.push({ id: o.id, label: `${o.label}${gb(o.size)}` }));
+  if (row.stale && stored) {
+    options.push({ id: stored, label: `${stored} — missing, running Automatic` });
+  }
+  return options;
+};
+
+// A labeled setting and its control rail. Stable identifiers let global
+// search reveal and focus the same row without maintaining a second catalog.
+const Field = ({ label, hint, children, className }) => {
+  return (
+    <div className={`px-setting ${className || ""}`} data-set-row=""
+      data-setting={settingId(textOf(label))} tabIndex={-1}>
+      <div className="px-setting-label">
+        {label && <span className="px-setting-name">{label}</span>}
+        {hint && <span className="px-setting-hint">{hint}</span>}
+      </div>
+      <div data-set-rail="" className="px-setting-rail">{children}</div>
+    </div>
+  );
+};
+Field.settingsKind = "field";
+
+// Rows travel as one card; a GroupLabel names the cards that follow it.
+const Rows = ({ children }) => <div className="px-set-rows">{children}</div>;
+
+const GroupLabel = ({ children, badge }) => {
+  return (
+    <div className="px-settings-group-heading" data-set-break="">
+      <span>{children}</span>
+      {badge}
+    </div>
+  );
+};
+GroupLabel.settingsKind = "group";
+
+// ── the library (9.30) ────────────────────────────────────────────────────
+// The Models tab is the read-only inventory: choosing per lane is the Image
+// and Video tabs' job, this one only ever REPORTS. One group per family, in
+// the order a user actually renders with them; everything without a lane
+// (Flux, audio, pipeline parts, unclassified) collapses into Other.
+const LIBRARY_ORDER = ["krea2", "zimage", "klein", "qwen_edit", "qwen_image",
+                       "anima", "moss_image", "minimax_h3", "video"];
+
+// The server's reason codes, said in the user's language. Keyed by the exact
+// reason model_profile writes; an unknown future reason passes through as-is.
+const HUMAN_REASON = {
+  "video model": "a video model — used by the Animate lanes",
+  "Flux needs its own Pixal pipeline": "a Flux model — no lane here runs it yet",
+  "audio model": "an audio model — no lane here runs it",
+  "auxiliary model, not a standalone image generator":
+    "a pipeline part — never renders on its own",
+  "no compatible Pixal pipeline yet": "no lane here runs it yet",
+  // An H3 merge whose filename carries no lane token is never laned by
+  // default - the silent fl2va fallback dropped a character's photo once.
+  "MiniMax H3 build whose name says neither fl2va nor ref2va":
+    "an H3 build whose name says neither fl2va nor ref2va — declare \"h3_lanes\" in its .metadata.json to lane it",
+};
+
+// The readable inventory: product name, filename, compatibility and disk
+// size. Heavy builds remain selectable; their tooltip explains offloading.
+const LibraryRow = ({ rel, name, meta, detectedGb, sharedLanes = [], children }) => {
+  const family = meta.family || "unknown";
+  const gb = meta.size ? meta.size / 1e9 : 0;
+  const heavy = gb > 0 && detectedGb > 0 && gb > detectedGb;
+  const lanes = (meta.compatible_recipes || []).map(prettyTemplate);
+  const dead = !meta.supported && family !== "video";
+  const state = family === "video"
+    ? HUMAN_REASON["video model"]
+    : (HUMAN_REASON[meta.reason] || meta.reason || "no lane here runs it yet");
+  const extraLanes = lanes.filter((lane) => !sharedLanes.includes(lane));
+  const filename = rel.split(/[\\/]/).pop();
+  return (
+    <div className="px-library-row" data-setting={`model-${settingId(rel)}`} tabIndex={-1}
+      title={rel + (lanes.length ? `\n${lanes.join(" · ")}` : "") + (heavy
+                 ? `\nlarger than this card's ${Math.round(detectedGb)} GB — it will offload and run slowly`
+                 : "")}>
+      <div className="px-library-identity">
+        <span className="px-library-name" style={{ color: dead ? "var(--textSec)" : "var(--text)" }}>
+          {meta.civitai_url ? (
+          <a href={meta.civitai_url} target="_blank" rel="noreferrer"
+             style={{ color: "inherit", textDecoration: "none" }}>
+            {name}
+          </a>
+          ) : name}
+        </span>
+        {filename !== name && <span className="px-library-file">{filename}</span>}
+        {(dead || extraLanes.length > 0 || family === "video") &&
+          <span className="px-library-detail">{meta.supported && family !== "video"
+            ? extraLanes.join(" · ") : state}</span>}
+        {meta.license && <span className="px-library-detail">{meta.license}</span>}
+        {children}
+      </div>
+      <span className="px-library-size" title="Size on disk">{gb ? `${gb.toFixed(1)} GB` : "—"}</span>
+    </div>
+  );
+};
+LibraryRow.settingsKind = "model";
+
+const LibraryFamily = ({ title, count, size, lanes, open, onToggle, children }) => (
+  <section className="px-library-family" data-setting={`section-${settingId(title)}`} tabIndex={-1}>
+    <Disclosure open={open} onToggle={onToggle} caretSide="trailing" caretSize={12}
+      triggerStyle={{ padding: "16px", color: "var(--text)", gap: 10 }}
+      trigger={<>
+        <span className="px-library-family-name">{title}</span>
+        <span className="px-library-count">{count} {count === 1 ? "build" : "builds"}</span>
+        <span className="px-library-family-size">{size ? `${size.toFixed(1)} GB` : ""}</span>
+      </>}>
+      <div className="px-library-family-body">
+        {lanes.length > 0 && <div className="px-library-lanes">{lanes.join(" · ")}</div>}
+        {children}
+      </div>
+    </Disclosure>
+  </section>
+);
+LibraryFamily.settingsKind = "section";
+
+const MemoryOverview = ({ gpu }) => (
+  <div className="px-memory-overview">
+    {[{ label: "Video memory", used: gpu?.used, total: gpu?.total },
+      { label: "System memory", used: gpu?.ram_used, total: gpu?.ram_total }].map((item) => {
+      const known = Number.isFinite(Number(item.used)) && Number(item.total) > 0;
+      const ratio = known ? Math.min(100, Number(item.used) / Number(item.total) * 100) : 0;
+      return <div key={item.label} className="px-memory-stat">
+        <span>{item.label}</span>
+        <strong>{known ? <>{Number(item.used).toFixed(1)} <small>/ {Number(item.total).toFixed(1)} GB</small></> : <ValueGhost w={112} />}</strong>
+        <span className="px-memory-track" role="meter" aria-label={item.label}
+          aria-valuenow={known ? Number(item.used) : undefined} aria-valuemin={0}
+          aria-valuemax={known ? Number(item.total) : undefined}>
+          <span style={{ width: `${ratio}%`, background: ratio >= 90 ? "var(--warning)" : "var(--accentDim)" }} />
+        </span>
+      </div>;
+    })}
+  </div>
+);
+
+// Two ways to have a brain: any OpenAI-compatible API, or a GGUF on this PC
+// (llama.cpp server the sidecar spawns itself). Quick chips just prefill the
+// inputs - users point at whatever provider they like.
+const QUICK_APIS = [
+  { label: "Kimi", url: "https://api.moonshot.ai/v1", model: "kimi-k3" },
+  { label: "DeepSeek", url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+  { label: "OpenRouter", url: "https://openrouter.ai/api/v1", model: "" },
+];
+const LOCAL_URL = "http://127.0.0.1:8191/v1";
+
+// The last /api/settings payload, shared by every mount of the panel.
+// Stale-while-revalidate: it seeds a remount before first paint, the mount
+// fetch refreshes it, and every successful save refreshes it quietly - so
+// the next mount can never flash pre-save values.
+let settingsCache = null;
+const SETTINGS_TAB_KEY = "pixal.settings.tab";
+// Six rooms (2026-08-22 was three, 9.30 added the library back): the model
+// decisions split by medium when one Models tab grew too crowded to scan.
+// General is the machine (appearance, the ComfyUI box, VRAM, folders), Image
+// and Video each hold their medium's model choices and finishers, Models is
+// the read-only library — browsed, not tuned, so it sits after Video rather
+// than pushing a most-touched tab down — Chat is the chat brain and the
+// reviewer (10.0 renamed the LABEL from "brain" to "chat"; the id
+// stays "brain" so a saved tab still restores), About the credits. A stale saved id fails the TABS check where
+// `tab` is initialised and lands on "general".
+const TABS = [
+  { id: "general", label: "General" },
+  { id: "image", label: "Image" },
+  { id: "video", label: "Video" },
+  { id: "models", label: "Models" },
+  { id: "brain", label: "Chat" },
+  { id: "network", label: "Network" },
+  { id: "licence", label: "Licence" },
+  { id: "about", label: "About" },
+];
+
+// Buy-me-a-beer link — paste your buymeacoffee.com (or ko-fi) page URL here
+// and the gold button on the About tab appears. Empty string = no button.
+const BEER_URL = "";
+
+// One supporter in the About row: quiet mono mark that lights up in the
+// brand's own color on hover — the same treatment the Animate dialog gives
+// the active engine, so the brands read but never shout.
+const Supporter = ({ label, title, Mark, href }) => {
+  const [hover, setHover] = useState(false);
+  // A mark that credits someone should go to them. Renders as an anchor when
+  // there is a destination and a plain div when there is not, so it is never a
+  // div pretending to be a link - focusable, middle-clickable, and it shows the
+  // target in the status bar like every other link on the machine.
+  const Tag = href ? "a" : "div";
+  const link = href ? { href, target: "_blank", rel: "noreferrer" } : {};
+  return (
+    <Tag title={title} {...link}
+      onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}
+      style={{
+        display: "flex", flexDirection: "column", alignItems: "center",
+        gap: SPACE[6], cursor: href ? "pointer" : "default",
+        textDecoration: "none",
+        color: hover ? "var(--text)" : "var(--textTer)",
+        transition: `color ${MOTION.hover}`,
+      }}>
+      <Mark size={22} active={hover} />
+      <span style={{ fontFamily: FONT, fontSize: TYPE.label, fontWeight: W.nav }}>
+        {label}
+      </span>
+    </Tag>
+  );
+};
+
+// Linear-style tab strip: bottom-border indicator, no fills. A tab is a place,
+// not a button - the quiet chrome keeps the sections themselves loud.
+// `info` rides AFTER the last tab, never inside one: a tip that moved with
+// the active tab would change that tab's width and shove its neighbour, and
+// a control may not reshape on selection.
+const TabStrip = ({ tabs, value, onChange, className, ariaLabel, info }) => (
+  <div role="tablist" aria-label={ariaLabel} data-setting={settingId(ariaLabel)} tabIndex={-1}
+    className={className} style={{ display: "flex", gap: SPACE[16],
+                               alignItems: "center",
+                               borderBottom: "1px solid var(--border)" }}>
+    {tabs.map((t) => {
+      const active = value === t.id;
+      return (
+        <button key={t.id} type="button" role="tab" aria-selected={active}
+          tabIndex={active ? 0 : -1}
+          onKeyDown={(e) => {
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+            e.preventDefault();
+            const i = e.key === "Home" ? 0 : e.key === "End" ? tabs.length - 1
+              : (tabs.indexOf(t) + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+            onChange(tabs[i].id); e.currentTarget.parentElement.children[i]?.focus();
+          }}
+          onClick={() => onChange(t.id)}
+          style={{ padding: `${SPACE[6]}px 0 ${SPACE[8]}px`, background: "transparent",
+                   border: "none", borderBottom: "2px solid",
+                   borderBottomColor: active ? "var(--accent)" : "transparent",
+                   marginBottom: -1, cursor: "pointer",
+                   color: active ? "var(--text)" : "var(--textTer)",
+                   fontFamily: FONT, fontSize: TYPE.ui, fontWeight: W.nav,
+                   whiteSpace: "nowrap",
+                   transition: `color ${MOTION.hover}, border-color ${MOTION.hover}` }}>
+          {t.label}
+        </button>
+      );
+    })}
+    {info && <InfoTip text={info} />}
+  </div>
+);
+TabStrip.settingsKind = "navigation";
+
+// A named card has one header divider. Rows inside it are separated by air.
+const Section = ({ title, gloss, children }) => {
+  return (
+    <section className="px-settings-card" data-setting={title ? `section-${settingId(textOf(title))}` : undefined}
+      tabIndex={title ? -1 : undefined}>
+      {title && (
+        <div className="px-settings-card-header" data-set-sublabel="">
+          <span className="px-settings-card-title">{title}</span>
+          {gloss && <span className="px-settings-card-gloss">{gloss}</span>}
+        </div>
+      )}
+      {children}
+    </section>
+  );
+};
+Section.settingsKind = "section";
+
+// The Licence tab (2026-10-18): each installed add-on, its key state, and
+// the one key field that unlocks every production it offers. The key goes
+// to the server and never comes back; only its last four characters do.
+const LicenceRows = ({ onNote }) => {
+  const [list, setList] = useState(null);
+  const [keys, setKeys] = useState({});
+  const [busy, setBusy] = useState(null);
+  const [confirming, setConfirming] = useState(null);
+  const load = async () => {
+    const r = await listExtensions();
+    setList(r?.ok ? r.extensions : []);
+    if (!r?.ok) onNote({ ok: false, text: r?.error || "Could not read add-ons" });
+  };
+  useEffect(() => { load(); }, []);
+  const act = async (ext, done, call) => {
+    setBusy(ext.id); onNote(null);
+    let r;
+    try { r = await call(); } catch (err) { r = { ok: false, error: err.message }; }
+    setBusy(null); setConfirming(null);
+    onNote(r?.ok ? { ok: true, text: done } : { ok: false, text: r?.error || "That did not work" });
+    if (r?.ok) { setKeys((k) => ({ ...k, [ext.id]: "" })); load(); }
+  };
+  if (list === null) return <Rows><Field label="Installed add-ons" hint={<LineGhost w={96} />} /></Rows>;
+  if (!list.length) return <Rows><Field label="No add-ons installed"
+    hint="Add-ons live in Pixal's data folder, under extensions." /></Rows>;
+  return list.map((ext) => {
+    const licence = ext.licence || {};
+    const key = keys[ext.id] || "";
+    const locked = licence.state === "none" || licence.state === "invalid";
+    return (
+      <Section key={ext.id} title={ext.version ? `${ext.name} ${ext.version}` : ext.name}>
+        {ext.error ? <Field label="Manifest" hint={ext.error} /> : <>
+          <Field label="Licence" hint={licenceLine(licence)} />
+          {locked && (
+            <Field label="Licence key" hint="One key unlocks every production">
+              <span style={{ display: "flex", gap: SPACE[8], alignItems: "center", width: 280 }}>
+                <input style={{ ...inputStyle, height: HEIGHT.rail, borderRadius: RADIUS.input,
+                                padding: `0 ${SPACE[12]}px` }}
+                  value={key} placeholder="Licence key" aria-label={`${ext.name} licence key`}
+                  autoComplete="off" spellCheck={false}
+                  onChange={(e) => setKeys((k) => ({ ...k, [ext.id]: e.target.value }))}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && key.trim()) {
+                      e.preventDefault();
+                      act(ext, `${ext.name} unlocked`, () => activateLicence(ext.id, key.trim()));
+                    }
+                  }} />
+                <Btn size="sm" disabled={busy === ext.id || !key.trim()}
+                  onClick={() => act(ext, `${ext.name} unlocked`, () => activateLicence(ext.id, key.trim()))}>
+                  Activate</Btn>
+              </span>
+            </Field>
+          )}
+          {locked && licence.buy_url && (
+            <Field label="Get a key" hint="Bought once, yours to keep">
+              <Btn size="sm" variant="primary" as="a" href={licence.buy_url} target="_blank"
+                rel="noreferrer">{unlockLabel(licence)}</Btn>
+            </Field>
+          )}
+          {licence.state === "active" && (
+            <Field label="This PC" hint="Deactivate to move the key to another PC">
+              <Btn size="sm" variant="danger" disabled={busy === ext.id}
+                onClick={() => (confirming === ext.id
+                  ? act(ext, "Key deactivated", () => deactivateLicence(ext.id))
+                  : setConfirming(ext.id))}>
+                {confirming === ext.id ? "Confirm deactivate" : "Deactivate"}</Btn>
+            </Field>
+          )}
+        </>}
+      </Section>
+    );
+  });
+};
+
+// A field that owns its own line, not a rail passenger: HEIGHT.row.
+// Buttons are lib/Btn - size "sm" on a rail, the default beside a field of
+// this height, "lg" only for a lone primary. This file used to carry its own
+// Btn at a height it measured for itself; the ladder owns it now.
+const inputStyle = {
+  height: HEIGHT.row, background: "var(--bg3)", border: "1px solid var(--border)",
+  borderRadius: RADIUS.pill, padding: `0 ${SPACE[16]}px`, fontSize: TYPE.ui,
+  color: "var(--text)", fontFamily: FONT, outline: "none", width: "100%",
+};
+
+export const SettingsMenu = ({ onClose, docked, phone }) => {
+  const store = useStore();
+  const gpu = useGpu();            // the meter no longer rides emit()
+  const [cfg, setCfg] = useState(null);
+  const [mode, setMode] = useState("api");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [model, setModel] = useState("");
+  const [localModel, setLocalModel] = useState("");
+  const [localList, setLocalList] = useState([]);
+  const [localKeep, setLocalKeep] = useState(true);
+  const [localGpu, setLocalGpu] = useState(-1);
+  // 9.60: whose rulebook the writer runs - the families list is server data
+  // (which prompts/official files exist), so the subline grows as data lands.
+  const [officialPrompting, setOfficialPrompting] = useState(false);
+  const [officialFamilies, setOfficialFamilies] = useState([]);
+  // The subline is live data (the families carrying an official file), held
+  // as a LineGhost until cfg lands. Computed here, next to vidLtx: a gloss
+  // that IS a live value carries no prose, so it costs no visible words.
+  const officialGloss = cfg ? (
+    <span className="px-ghost-in">{officialFamilies.map(familyName).join(", ")}</span>
+  ) : (
+    <LineGhost w={64} />
+  );
+  const [criticModel, setCriticModel] = useState("");
+  const [criticInstalled, setCriticInstalled] = useState([]);
+  const [criticBrain, setCriticBrain] = useState(null);
+  const [upscale, setUpscale] = useState(null);
+  // The clip upscaler stores ONE string ("VSR High" / "LTX 2.5 2x"), but it
+  // is really an engine plus, for RTX only, a quality. Splitting it in the UI
+  // means bouncing to LTX and back would otherwise forget which tier you were
+  // on, so remember it - seeded from whatever the config loads with.
+  const lastVsr = useRef(VSR_DEFAULT_MODE);
+  const vidLtx = String((upscale && upscale.video_mode) || "").startsWith("LTX");
+  const [editCfg, setEditCfg] = useState(null);
+  const [vae, setVae] = useState(null);
+  const [pidCfg, setPidCfg] = useState(null);
+  const [videoCfg, setVideoCfg] = useState(null);
+  const [stillCfg, setStillCfg] = useState(null);
+  const [h3Cfg, setH3Cfg] = useState(null);
+  const [comfyEditor, setComfyEditor] = useState(false);
+  const [comfyConsole, setComfyConsole] = useState("tui");
+  const [explicit, setExplicit] = useState("auto");
+  const [vramProfile, setVramProfile] = useState("auto");
+  const [roots, setRoots] = useState([]);
+  const [extraRoots, setExtraRoots] = useState([]);
+  const [newRoot, setNewRoot] = useState("");
+  const [libraryOpen, setLibraryOpen] = useState({});
+  const [note, setNote] = useState(null);
+  const [upd, setUpd] = useState(null);
+  const settingsBodyRef = useRef(null);
+  const [busy, setBusy] = useState(false);
+  const [activity, setActivity] = useState("");
+  // The DLSS runtime seat: Pixal can neither ship nor
+  // fetch the DLL (no legal source exists until NVIDIA releases DLSS 5),
+  // so the row offers the next best thing - pick your own copy and the
+  // server seats it in the node's runtime folder, sha-checked.
+  const [dllBusy, setDllBusy] = useState(false);
+  const dllInputRef = useRef(null);
+  const seatDll = async (file) => {
+    if (!file) return;
+    setDllBusy(true); setNote(null);
+    try {
+      const form = new FormData();
+      form.append("dll", file, file.name);
+      const r = await fetch("/api/dlss5/dll", { method: "POST", body: form });
+      const d = await r.json();
+      if (d.ok) {
+        setStillCfg((s) => ({ ...(s || {}), dlss5_available: true, dlss5_dll: true }));
+        store.loadFinish?.();
+        setNote(d.verified
+          ? { ok: true, text: `DLSS 5 runtime verified — ${d.version}` }
+          : { ok: true, text: "runtime seated — unrecognized build, may not run" });
+      } else {
+        setNote({ ok: false, text: d.error || "failed" });
+      }
+    } catch (e) { setNote({ ok: false, text: e.message }); }
+    setDllBusy(false);
+  };
+  const [comfyBusy, setComfyBusy] = useState(false);
+  // The brain's idle window (9.46): minutes before the local brain unloads
+  // itself. 0 = Never, it stays resident.
+  const [idleMin, setIdleMin] = useState(10);
+  const [showKey, setShowKey] = useState(false);
+  const [comfyUrl, setComfyUrl] = useState("");
+  // The last-used tab is remembered - "where was that setting" usually means
+  // the tab you were in yesterday.
+  const [tab, setTab] = useState(() => {
+    try {
+      const saved = window.localStorage.getItem(SETTINGS_TAB_KEY);
+      return TABS.some((t) => t.id === saved) ? saved : "general";
+    } catch { return "general"; }
+  });
+  const pickTab = (id) => {
+    setTab(id);
+    try { window.localStorage.setItem(SETTINGS_TAB_KEY, id); }
+    catch { /* private mode / storage disabled */ }
+  };
+  // A caller asked for a specific tab (the chat's "no brain" notice opens
+  // the Chat tab). Consume the request once so it does not pin the tab.
+  // Licence is an add-on page: with the add-on switch off (the server's
+  // answer, store.addonsEnabled) the tab and its search rows are gone, and a
+  // remembered Licence tab opens General.
+  const tabs = store.addonsEnabled ? TABS : TABS.filter((t) => t.id !== "licence");
+  const shownTab = tabs.some((t) => t.id === tab) ? tab : "general";
+  const wantedTab = store.settingsTab;
+  useEffect(() => {
+    if (!wantedTab) return;
+    if (tabs.some((t) => t.id === wantedTab)) pickTab(wantedTab);
+    store.clearSettingsTab();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wantedTab]);
+  // Global settings search stays local. "/" focuses it unless the user is
+  // already typing in an input; SettingsWorkspace handles results and Escape.
+  const [query, setQuery] = useState("");
+  const searchRef = useRef(null);
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" ||
+                t.isContentEditable)) return;
+      e.preventDefault();
+      searchRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  // One payload, applied the same way whether it came off the wire or out
+  // of the module cache below the component's own scope (settingsCache).
+  const applySettings = (d) => {
+      setCfg(d);
+      setVramProfile((d.vram && d.vram.profile) || "auto");
+      const isLocal = d.llm.base_url.includes("127.0.0.1:8191");
+      // when saved brain is local, prefill the API inputs with a sane default
+      // instead of leaking the internal :8191 address into them
+      setBaseUrl(isLocal ? QUICK_APIS[0].url : d.llm.base_url);
+      setModel(isLocal ? QUICK_APIS[0].model : d.llm.model);
+      setLocalModel(d.llm.local_model || "");
+      setLocalList(d.llm.local_llms || []);
+      setLocalKeep(d.llm.local_keep !== false);
+      setLocalGpu(Number.isInteger(d.llm.local_gpu_layers) ? d.llm.local_gpu_layers : -1);
+      setIdleMin(Number.isFinite(d.llm.local_idle_minutes) ? d.llm.local_idle_minutes : 10);
+      setOfficialPrompting(!!d.llm.official_prompting);
+      setOfficialFamilies(d.llm.official_families || []);
+      setCriticModel(d.critic.model);
+      setCriticInstalled(d.critic.installed || []);
+      setCriticBrain(d.critic.brain || null);
+      setUpscale(d.upscale || null);
+      // Seed the remembered RTX tier, so opening Settings on a clip set to
+      // LTX and switching to RTX lands on the tier you last chose rather
+      // than a hardcoded one.
+      const vm = d.upscale && d.upscale.video_mode;
+      if (vm && !String(vm).startsWith("LTX")) lastVsr.current = vm;
+      setEditCfg(d.edit || null);
+      setVae(d.vae || null);
+      setPidCfg(d.pid || null);
+      setVideoCfg(d.video || null);
+      setStillCfg(d.still || null);
+      setH3Cfg(d.h3 || null);
+      setRoots(d.model_roots);
+      setExtraRoots(d.extra_model_roots);
+      setComfyUrl(d.comfy_url || "");
+      setComfyEditor(!!d.comfy_editor);
+      setComfyConsole(d.comfy_console === "plain" ? "plain" : "tui");
+      setExplicit(["on", "off"].includes(d.explicit) ? d.explicit : "auto");
+      setMode(isLocal ? "local" : "api");
+  };
+  // Seed from the cache BEFORE first paint. The panel has two mount sites -
+  // docked in the rail, floating over narrow layouts - so a dock swap or a
+  // wide/narrow crossing remounts it, and every remount painted the full
+  // skeleton and re-paid the fetch, so settings appeared to load twice. A
+  // seeded remount paints real values
+  // immediately; the fetch below only revalidates behind it.
+  useLayoutEffect(() => { if (settingsCache) applySettings(settingsCache); }, []);
+  useEffect(() => {
+    fetch("/api/settings").then((r) => r.json()).then((d) => {
+      settingsCache = d;
+      applySettings(d);
+    }).catch(() => setNote({ ok: false, text: "settings endpoint unreachable" }));
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    const unsubscribe = subscribe((event) => {
+      if (!event.done || event.error || !["scan", "quant_fetch"].includes(event.type)) return;
+      fetch("/api/settings").then((response) => {
+        if (!response.ok) throw new Error("Could not refresh model settings.");
+        return response.json();
+      }).then((data) => {
+        if (!alive) return;
+        settingsCache = data;
+        setVae(data.vae);
+      }).catch((error) => { if (alive) setNote({ ok: false, text: error.message }); });
+    });
+    return () => { alive = false; unsubscribe(); };
+  }, []);
+
+  // 9.24a: the update check is advisory end to end. The server caches the
+  // answer for hours and replies "unknown" when offline; a failed fetch here
+  // surfaces nothing at all - never a note, never a red state. 9.17c: the
+  // catch still resolves the slot - { ok: false } renders the same nothing,
+  // and the ghost is not left shimmering over a check that is done.
+  //
+  // Advisory is now ALL it is. 9.24b's download-and-open-the-installer control
+  // was removed 2026-09-04: handing the user a wizard meant killing the
+  // sidecar AND ComfyUI before the install had begun, so a cancelled or failed
+  // wizard left a dead studio and a manual relaunch (and it always targeted
+  // {localappdata}\Programs\Pixal, never the root actually running). The About
+  // slot names the release and links to it. Nothing here starts an install
+  // until an update can finish one and bring Pixal back by itself.
+  // /api/update/{download,cancel,launch} still exist server-side, unreferenced.
+  useEffect(() => {
+    fetch("/api/update-check").then((r) => r.json()).then(setUpd)
+      .catch(() => setUpd({ ok: false }));
+  }, []);
+
+  // Auto-apply: every control saves the moment it changes - no Save button.
+  const apply = async (partial, okText = "saved") => {
+    setActivity("Saving changes…"); setBusy(true); setNote(null);
+    try {
+      const r = await fetch("/api/settings", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(partial) });
+      const d = await r.json();
+      setNote(d.ok ? { ok: true, text: okText } : { ok: false, text: d.error || "failed" });
+      // The POST answers ok/error, never the payload - refresh the module
+      // cache quietly so the next mount does not flash pre-save values.
+      if (d.ok) fetch("/api/settings").then((r2) => r2.json())
+        .then((d2) => { settingsCache = d2; }).catch(() => {});
+      setBusy(false);
+      return d.ok;
+    } catch (e) { setNote({ ok: false, text: e.message }); }
+    setBusy(false);
+    return false;
+  };
+
+  // ComfyUI lifecycle actions hit their own routes rather than /api/settings -
+  // they change nothing that persists, so they must not write config.
+  const comfyAction = async (url, pending, okText) => {
+    setComfyBusy(true); setNote({ ok: true, text: pending });
+    try {
+      const r = await fetch(url, { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: "{}" });
+      const d = await r.json();
+      setNote(d.ok ? { ok: true, text: okText }
+                   : { ok: false, text: d.error || "failed" });
+    } catch (e) { setNote({ ok: false, text: e.message }); }
+    setComfyBusy(false);
+  };
+
+  // 9.46: a clean-up action says what it actually freed - "done" teaches
+  // nothing. freed_gb rides the response; when the machine cannot measure,
+  // the toast says so in plain words rather than inventing a number. A
+  // declined UAC is the user's own choice and says exactly that.
+  const freeAction = async (url, pending, label) => {
+    setComfyBusy(true); setNote({ ok: true, text: pending });
+    try {
+      const r = await fetch(url, { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: "{}" });
+      const d = await r.json();
+      if (d.ok) {
+        const n = d.freed_gb;
+        setNote(d.freed === false && d.note ? { ok: true, text: d.note }
+          : Number.isFinite(n) ? { ok: true, text: `${label}: ${n} GB back` }
+          : { ok: true, text: `${label}: freed - could not measure` });
+      } else {
+        setNote({ ok: false,
+                  text: d.error === "cancelled" ? "Desktop reset cancelled"
+                                                : d.error || "failed" });
+      }
+    } catch (e) { setNote({ ok: false, text: e.message }); }
+    setComfyBusy(false);
+  };
+
+  // One click, the lot: the four frees in the buttons' order, one toast with
+  // the measured total. A declined desktop prompt does not sink the rest.
+  const freeAll = async () => {
+    setComfyBusy(true); setNote({ ok: true, text: "freeing everything" });
+    let total = 0, measured = false, failed = null;
+    for (const url of ["/api/comfy/free", "/api/llm/free",
+                       "/api/ram/free", "/api/desktop/reset"]) {
+      try {
+        const r = await fetch(url, { method: "POST",
+          headers: { "Content-Type": "application/json" }, body: "{}" });
+        const d = await r.json();
+        if (d.ok && Number.isFinite(d.freed_gb)) {
+          total += d.freed_gb; measured = true;
+        } else if (!d.ok && d.error !== "cancelled") {
+          failed = failed || d.error || "failed";
+        }
+      } catch (e) { failed = failed || e.message; }
+    }
+    setNote(failed && !measured ? { ok: false, text: failed }
+      : { ok: true, text: `${Math.round(total * 10) / 10} GB back` });
+    setComfyBusy(false);
+  };
+
+  // The API inputs apply on blur/Enter - but only when actually changed, so
+  // tabbing through the panel doesn't spam config writes.
+  const apiDirty = cfg && (baseUrl !== cfg.llm.base_url || model !== cfg.llm.model);
+  const applyApi = (url = baseUrl, mdl = model) => {
+    if (cfg) setCfg({ ...cfg, llm: { ...cfg.llm, base_url: url, model: mdl } });
+    apply({ llm: { base_url: url, model: mdl } }, "api brain applied");
+  };
+
+  const test = async () => {
+    setActivity("Testing connection…"); setBusy(true); setNote(null);
+    try {
+      const r = await fetch("/api/settings/test", { method: "POST" });
+      const d = await r.json();
+      setNote(d.ok ? { ok: true, text: "connected - " + d.model }
+                   : { ok: false, text: d.error || "test failed" });
+    } catch (e) { setNote({ ok: false, text: e.message }); }
+    setBusy(false);
+  };
+
+  const openSystemPrompt = async () => {
+    setActivity("Opening system prompt…"); setBusy(true); setNote(null);
+    try {
+      const r = await fetch("/api/settings/chat-prompt/open", { method: "POST" });
+      const d = await r.json();
+      setNote(d.ok ? { ok: true, text: "System prompt opened in your text editor" }
+                   : { ok: false, text: d.error || "Could not open the system prompt" });
+    } catch (e) { setNote({ ok: false, text: e.message }); }
+    setBusy(false);
+  };
+
+  const addRoot = () => {
+    const r = newRoot.trim();
+    if (r && !extraRoots.includes(r)) {
+      const next = [...extraRoots, r];
+      setExtraRoots(next);
+      apply({ extra_model_roots: next }, "folder added - rescan to index it");
+    }
+    setNewRoot("");
+  };
+
+  // The video model picker lists the chosen default engine's models; with no
+  // default engine set it lists every engine's, labeled engine · model.
+  const videoEngines = (videoCfg && videoCfg.engines) || [];
+  const chosenEngine = videoEngines.find(
+    (e) => e.id === (videoCfg && videoCfg.default_engine));
+  const videoModelOptions = chosenEngine
+    ? (chosenEngine.models || [])
+    : videoEngines.flatMap((e) => (e.models || []).map((m) => ({
+        ...m, label: `${e.label} · ${m.label}` })));
+
+  // The card's total once ComfyUI has answered - the edit lanes' only use is
+  // the advisory tooltip on a build heavier than the card (9.29). Null = the
+  // card was never read, and the option says nothing at all.
+  const detectedGb = (cfg && cfg.vram && cfg.vram.detected_gb) || null;
+
+  // 9.46: the clean-up buttons sleep while the card is working - a flush
+  // mid-render would fight the job for the very memory it is using.
+  const renderBusy = (store.liveJobs || []).length > 0;
+
+  // 9.30 (Models tab): the whole library, read from the same /api/options
+  // payload the composer already holds. Grouped by family in the order a
+  // user renders with them, alphabetical by the SHOWN name inside; families
+  // with no lane here collapse into "other". The unprofiled-LoRA count is
+  // the one fact the app never told anyone: files no family claimed, which
+  // render-time stacking skips rather than silently ignores.
+  const lib = (store.options && store.options.models) || [];
+  const libMeta = (store.options && store.options.model_meta) || {};
+  const libLoras = (store.options && store.options.loras) || [];
+  const unprofiled = libLoras.filter((l) => !l.supported).length;
+  const libGroups = [];
+  for (const rel of lib) {
+    const fam = (libMeta[rel] || {}).family;
+    const key = LIBRARY_ORDER.includes(fam) ? fam : "other";
+    let g = libGroups.find((x) => x.key === key);
+    if (!g) { g = { key, rows: [] }; libGroups.push(g); }
+    g.rows.push(rel);
+  }
+  libGroups.sort((a, b) =>
+    (LIBRARY_ORDER.includes(a.key) ? LIBRARY_ORDER.indexOf(a.key) : LIBRARY_ORDER.length) -
+    (LIBRARY_ORDER.includes(b.key) ? LIBRARY_ORDER.indexOf(b.key) : LIBRARY_ORDER.length));
+  // Name every row. Two human candidates exist for a build - the matched
+  // title (Civitai / lora-manager / embedded) and prettyModel's product
+  // name - and neither wins outright: the titles collapse the three Anima
+  // builds to "Anima", prettyModel collapses five Krea 2 builds to "Krea
+  // 2". So a row takes whichever candidate collides LESS inside its own
+  // group, the title on a tie; the raw relpath stays the tooltip, never
+  // the label.
+  for (const g of libGroups) {
+    const cands = g.rows.map((rel) => {
+      const m = libMeta[rel] || {};
+      const fam = m.family || "unknown";
+      // model_profile files H3 under "video"; prettyModel only names its
+      // lanes from the minimax_h3 family, so hand it the same hint the
+      // classifier used (its own "minimax h3\" path prefix).
+      const pmFam = fam === "video" &&
+        rel.replace(/\//g, "\\").toLowerCase().startsWith("minimax h3\\")
+        ? "minimax_h3" : fam;
+      return { rel,
+               title: String(m.title || "").trim(),
+               pretty: String(prettyModel(rel, pmFam) || "") };
+    });
+    const tally = (pick) => cands.reduce((seen, c) => {
+      const k = c[pick].toLowerCase();
+      if (k) seen[k] = (seen[k] || 0) + 1;
+      return seen;
+    }, {});
+    const tSeen = tally("title"), pSeen = tally("pretty");
+    g.names = {};
+    for (const c of cands) {
+      const tLow = c.title.toLowerCase(), pLow = c.pretty.toLowerCase();
+      // A candidate that strictly contains the other says strictly more
+      // ("Minimax" < "MiniMax H3 I2V"; "Anima" < "Anima Turbo v1.0") and
+      // always wins. Otherwise the less-colliding candidate, title on a
+      // tie (the picker convention).
+      const prettyMore = tLow && pLow && pLow.includes(tLow) && pLow !== tLow;
+      const titleMore = tLow && pLow && tLow.includes(pLow) && pLow !== tLow;
+      const tN = c.title ? (tSeen[tLow] || 0) : 99;
+      const pN = c.pretty ? (pSeen[pLow] || 0) : 99;
+      const useTitle = c.title && !prettyMore &&
+        (titleMore || tN < pN || (tN === pN && c.title.length >= c.pretty.length));
+      g.names[c.rel] = useTitle ? c.title : (c.pretty || c.title);
+    }
+    g.rows.sort((a, b) =>
+      g.names[a].toLowerCase().localeCompare(g.names[b].toLowerCase()) ||
+      a.toLowerCase().localeCompare(b.toLowerCase()));
+  }
+  // 10.0's family badges: the inventory knows which LIBRARY_ORDER families
+  // have builds on disk (Installed) and which have none (Install - visual
+  // state only; the install flow is an open product decision). It does NOT
+  // know a size or a missing-file count, so the action badge carries no
+  // "· N GB" the data cannot back. Absent families interleave in the same
+  // LIBRARY_ORDER so the list reads as the full roster, not just the
+  // present part of it.
+  const familyGroups = [];
+  for (const key of [...LIBRARY_ORDER, "other"]) {
+    const g = libGroups.find((x) => x.key === key);
+    if (g) familyGroups.push(g);
+    else if (key !== "other") familyGroups.push({ key, rows: null, names: {} });
+  }
+
+  for (const group of familyGroups) {
+    group.assetProfiles = familyAssetProfiles(group.rows || [], vae?.model_assets);
+    const metadata = (group.rows || []).map((rel) => libMeta[rel] || {});
+    group.size = metadata.reduce((sum, model) => sum + (model.size || 0), 0) / 1e9;
+    group.lanes = (metadata[0]?.compatible_recipes || [])
+      .filter((lane) => metadata.every((model) => (model.compatible_recipes || []).includes(lane)))
+      .map(prettyTemplate);
+  }
+
+  const network = useNetworkSettings(tab === "network", setNote);
+  const lan = network.data?.lan;
+  const tailscale = network.data?.tailscale;
+
+  const refreshModelAssets = async () => {
+    const response = await fetch("/api/settings");
+    if (!response.ok) throw new Error("Could not refresh installed files.");
+    const data = await response.json();
+    settingsCache = data;
+    setVae(data.vae);
+    store.loadOptions();
+  };
+
+  // Evaluate all page descriptions for search; only the active page mounts.
+  // Existing setting handlers and their loading gates remain the source of truth.
+  const page = (tab) => (
+    <>
+        {tab === "network" && (<>
+          <GroupLabel>Share your studio</GroupLabel>
+          <Rows>
+            <Field label="Connection status" hint="Keep this PC awake and Pixal running while sharing.">
+              <Btn size="sm" disabled={network.busy} onClick={() => network.refresh()}>
+                {network.busy ? "Checking…" : "Refresh"}
+              </Btn>
+            </Field>
+          </Rows>
+          {network.error && <Rows><Field label="Sharing needs attention" hint={network.error}>
+            {network.setupUrl && <Btn as="a" size="sm" href={network.setupUrl} target="_blank" rel="noreferrer">Finish setup</Btn>}
+          </Field></Rows>}
+          {network.data?.local === false ? <Rows>
+            <Field label="Manage sharing on your PC" hint="Open http://127.0.0.1:8190 on the PC running Pixal." />
+          </Rows> : <>
+            <Section title={<>Local network <InfoTip text="Devices on the same Wi-Fi can use your access link; changing LAN sharing takes effect after restarting Pixal. If another device cannot connect, allow Pixal's Python server through Windows Firewall on Private networks." /></>}>
+              <Field label="Share on Wi-Fi / LAN" hint="Open Pixal from devices on your trusted home network.">
+                {lan ? (<Switch className="px-ghost-in" label="Share on Wi-Fi / LAN" on={lan.enabled} disabled={network.busy}
+                  onChange={(enabled) => network.refresh({ lan_access: enabled })} />) : (<SwitchGhost />)}
+              </Field>
+              {lan?.restart_required && <Field label="Restart required"
+                hint={lan.active ? "LAN access stays on until Pixal restarts." : "LAN access starts after Pixal restarts."}>
+                <Btn size="sm" disabled={network.busy} onClick={network.restart}>Restart Pixal</Btn>
+              </Field>}
+              {lan?.urls.map((url) => <NetworkLink key={url} url={url} label="Local network access link" onNote={setNote} />)}
+              {lan?.active && <Field label="Connect from another device"
+                hint={lan.urls.length ? "Open an access link on the same Wi-Fi."
+                  : "No address found. Connect Wi-Fi or Ethernet, then refresh."} />}
+            </Section>
+            <Section title={<span style={{ display: "inline-flex", alignItems: "center", gap: SPACE[8] }}><TailscaleMark size={16} /> Tailscale HTTPS <InfoTip text="Connect both devices to Tailscale for private HTTPS access at home or away; sharing also works with the LAN switch off." /></span>}>
+              <Field label="Private HTTPS access" hint="Connect through your own Tailscale network, at home or away.">
+                {tailscale ? (<span className="px-ghost-in">{tailscale.enabled === null ? <SwitchGhost /> :
+                  <Switch label="Private HTTPS access" on={tailscale.enabled}
+                    disabled={network.busy || (!tailscale.connected && !tailscale.enabled) || tailscale.conflict || !!tailscale.error}
+                    onChange={(enabled) => network.refresh({ tailscale_enabled: enabled })} />}</span>) : (<SwitchGhost />)}
+              </Field>
+              <Field label="Tailscale" hint={!tailscale ? "Checking this PC…" : tailscale.error || tailscale.message ||
+                (tailscale.enabled ? "Connected · HTTPS sharing is on" : tailscale.connected ? "Connected · ready to share" : "Not installed on this PC")}>
+                {tailscale && !tailscale.installed && <Btn as="a" size="sm" href={tailscale.download_url}
+                  target="_blank" rel="noreferrer">Download Tailscale</Btn>}
+                {tailscale?.installed && <Btn as="a" size="sm" href={tailscale.setup_url}
+                  target="_blank" rel="noreferrer">Setup guide</Btn>}
+              </Field>
+              {tailscale?.url && <NetworkLink url={tailscale.url} label="Tailscale HTTPS access link" onNote={setNote} />}
+            </Section>
+            <Rows><Field label="Your access links" hint="Links grant studio access. Share only with trusted people." /></Rows>
+          </>}
+        </>)}
+        {tab === "licence" && (<>
+          <GroupLabel>Add-ons</GroupLabel>
+          <LicenceRows onNote={setNote} />
+        </>)}
+        {tab === "general" && (<>
+        <GroupLabel>Preferences</GroupLabel>
+        <Rows>
+          <Field label={<>Appearance <InfoTip text="System follows Windows' own light/dark setting and changes with it." /></>}>
+            <SegmentedControl variant="pill" ariaLabel="Appearance" value={store.themePref}
+              onChange={(v) => store.setTheme(v)}
+              options={[
+                { v: "light", label: "Light", Icon: Sun },
+                { v: "dark", label: "Dark", Icon: Moon },
+                { v: "system", label: "System", Icon: DesktopTower },
+              ]} />
+          </Field>
+          <Field label={<>Explicit content <InfoTip text="Auto reads your prompt and follows it; Allow never holds back; Never keeps everyone clothed. Uncensored writing needs a local abliterated model — most APIs refuse NSFW." /></>}>
+            {cfg ? (
+              <SegmentedControl variant="pill" className="px-ghost-in" ariaLabel="Explicit content" value={explicit}
+                onChange={(id) => {
+                  setExplicit(id);
+                  apply({ explicit: id },
+                        id === "auto" ? "reading it from your words"
+                          : id === "on" ? "explicit allowed" : "explicit off");
+                }}
+                options={[{ v: "auto", label: "Auto" },
+                          { v: "on", label: "Allow" },
+                          { v: "off", label: "Never" }]} />
+            ) : (
+              /* the stored value is still in flight - a ghost, never a guess
+                 (this row lit on "auto" with "on" stored was the defect) */
+              <SegGhost segments={3} />
+            )}
+          </Field>
+        </Rows>
+
+        <GroupLabel>This machine</GroupLabel>
+        <Section title={<>Compute <InfoTip text="The ComfyUI box that renders. Another rig's address borrows its GPU. Restart is for the state no endpoint can fix." /></>}>
+          {/* A full-width field and a button floating under it were the only
+              two things in this section that were not rows, and they read as
+              debris beside four aligned ones. One grammar now: label and its
+              one fact left, one control on the right rail. */}
+          <Rows>
+          {/* No hint: a 260px field on the rail leaves the label lane too
+              narrow to hold one without clipping it to "The…", and Compute's
+              own tip already says what the address is. */}
+          <Field label="Address">
+            <input style={{ ...inputStyle, height: HEIGHT.rail, width: 260,
+                            fontSize: TYPE.label, padding: `0 ${SPACE[12]}px` }}
+                   value={comfyUrl}
+                   aria-label="ComfyUI address"
+                   autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
+                   onChange={(e) => setComfyUrl(e.target.value)}
+                   onBlur={() => {
+                     if (cfg && comfyUrl.trim() !== (cfg.comfy_url || "")) {
+                       setCfg({ ...cfg, comfy_url: comfyUrl.trim() });
+                       apply({ comfy_url: comfyUrl.trim() }, "compute applied");
+                     }
+                   }}
+                   placeholder="http://127.0.0.1:8188 (this PC)" />
+          </Field>
+          <Field label="ComfyUI">
+            <Btn size="sm" disabled={comfyBusy} onClick={() => comfyAction(
+              "/api/comfy/restart", "restarting ComfyUI",
+              "ComfyUI restarting - the boot meter takes it from here")}>
+              Restart
+            </Btn>
+          </Field>
+          <Field label={<>On startup <InfoTip text="ComfyUI likes to pop its node editor in a browser tab when it starts. Quiet keeps that from interrupting; the editor is always at the compute address above." /></>}>
+            {cfg ? (
+              <SegmentedControl variant="pill" className="px-ghost-in" ariaLabel="When ComfyUI boots" value={comfyEditor}
+                onChange={(on) => {
+                  setComfyEditor(on);
+                  apply({ comfy_editor: on },
+                        on ? "editor tab will open on the next ComfyUI boot"
+                           : "quiet boots applied");
+                }}
+                options={[{ v: false, label: "Quiet" },
+                          { v: true, label: "Open editor" }]} />
+            ) : (
+              <SegGhost segments={2} />
+            )}
+          </Field>
+          <Field label={<>Console window <InfoTip text="Meters wrap the launcher in a boot dashboard and keep an errors-only log at logs\comfy-errors.log. Plain console is the raw ComfyUI output. Either way, closing that window stops ComfyUI." /></>}>
+            {cfg ? (
+              <SegmentedControl variant="pill" className="px-ghost-in" ariaLabel="ComfyUI console window" value={comfyConsole}
+                onChange={(id) => {
+                  setComfyConsole(id);
+                  apply({ comfy_console: id },
+                        id === "tui" ? "meters on the next ComfyUI boot"
+                                     : "plain console on the next ComfyUI boot");
+                }}
+                options={[{ v: "tui", label: "Meters" },
+                          { v: "plain", label: "Plain console" }]} />
+            ) : (
+              <SegGhost segments={2} />
+            )}
+          </Field>
+          </Rows>
+        </Section>
+
+        <Section title={<>Memory <InfoTip text="Pixal releases idle models automatically when a render needs room. The manual controls below release cached weights immediately; the next use reloads them." /></>}>
+          <MemoryOverview gpu={gpu} />
+          <Rows>
+          <Field label={<>Models idle after <InfoTip text="Idle, the brain and render models unload, freeing RAM and VRAM. The next use reloads them in seconds." /></>}>
+            {cfg ? (
+              <SegmentedControl variant="pill" className="px-ghost-in" ariaLabel="Models idle after" value={idleMin}
+                onChange={(v) => {
+                  setIdleMin(v);
+                  apply({ llm: { local_idle_minutes: v } },
+                        v > 0 ? `models unload after ${v} min`
+                              : "models stay resident");
+                }}
+                options={[{ v: 5, label: "5 min" },
+                          { v: 10, label: "10 min" },
+                          { v: 30, label: "30 min" },
+                          { v: 0, label: "Never" }]} />
+            ) : (
+              <SegGhost segments={4} />
+            )}
+          </Field>
+          <Field label={<>VRAM profile <InfoTip text="What this machine can hold resident. Advisory: pickers flag what a tier holds poorly — the VRAM butler still manages the card at render time." /></>}
+                 hint={!cfg ? (
+                   /* saying the card is unread before the fetch landed was
+                      the second lie in the screenshot - the label stays,
+                      the line ghosts */
+                   <LineGhost w={180} />
+                 ) : (
+                   <span className="px-ghost-in">{cfg.vram && cfg.vram.detected_gb
+                     ? `The card reads as ${Math.round(cfg.vram.detected_gb)} GB.`
+                     : "Card not read yet — auto follows it."}</span>
+                 )}>
+            {cfg ? (
+              <SegmentedControl variant="pill" className="px-ghost-in" ariaLabel="VRAM profile" value={vramProfile}
+                onChange={(t) => {
+                  setVramProfile(t);
+                  apply({ vram_profile: t },
+                        t === "auto" ? "following the card" : `pinned the ${t} GB profile`);
+                }}
+                options={[
+                  { v: "auto", label: `Auto${cfg.vram && cfg.vram.detected
+                      ? ` · ${cfg.vram.detected === "low" ? "under 16" : cfg.vram.detected} GB`
+                      : ""}` },
+                  ...["32", "24", "16"].map((t) => ({ v: t, label: `${t} GB` })),
+                ]} />
+            ) : (
+              <SegGhost segments={4} />
+            )}
+          </Field>
+          </Rows>
+        </Section>
+
+        <Section title="Maintenance" gloss="Release cached models and memory.">
+          <Rows>
+          <Field label="Video memory">
+            <Btn size="sm" disabled={comfyBusy || renderBusy}
+                 title={renderBusy ? "wait for the render" : undefined}
+                 onClick={() => freeAction("/api/comfy/free", "freeing VRAM", "VRAM")}>
+              Free
+            </Btn>
+          </Field>
+          {/* The one flush the VRAM row deliberately will not do. It is
+              here because a chat model with a grown KV cache was measured at
+              7.2GB, and MiniMax H3's DiT alone wants ~20GB of the card. */}
+          <Field label="Chat brain">
+            <Btn size="sm" disabled={comfyBusy || renderBusy}
+                 title={renderBusy ? "wait for the render" : undefined}
+                 onClick={() => freeAction("/api/llm/free", "freeing the brain", "Brain")}>
+              Free
+            </Btn>
+          </Field>
+          <Field label="System RAM">
+            <Btn size="sm" disabled={comfyBusy || renderBusy}
+                 title={renderBusy ? "wait for the render" : undefined}
+                 onClick={() => freeAction("/api/ram/free", "freeing RAM", "RAM")}>
+              Free
+            </Btn>
+          </Field>
+          <Field label={<>Desktop <InfoTip text="Restarts Explorer and the Windows compositor, which hoard video memory. One screen flash, Explorer windows close, admin prompt; an idle ComfyUI may restart." /></>}>
+            <Btn size="sm" disabled={comfyBusy || renderBusy}
+                 title={renderBusy ? "wait for the render" : undefined}
+                 onClick={() => freeAction("/api/desktop/reset", "resetting the desktop", "Desktop")}>
+              Reset
+            </Btn>
+          </Field>
+          <Field label="Everything">
+            <Btn size="sm" disabled={comfyBusy || renderBusy}
+                 title={renderBusy ? "wait for the render" : undefined}
+                 onClick={freeAll}>
+              Free all
+            </Btn>
+          </Field>
+          </Rows>
+        </Section>
+
+        <Section title="Model folders"
+                 gloss={cfg ? (
+                   <span className="px-ghost-in">{`Where checkpoints and LoRAs live. Found ${cfg.catalog_size} files.`}</span>
+                 ) : (
+                   <>Where checkpoints and LoRAs live. <ValueGhost w={92} /></>
+                 )}>
+          {cfg ? (<>
+            {roots.map((r) => (
+              <div key={r} className="px-ghost-in" style={{ display: "flex", alignItems: "center", gap: SPACE[8],
+                                    fontFamily: MONO, fontSize: 10, color: "var(--textSec)" }}>
+                <FolderOpen size={12} weight="duotone" style={{ color: "var(--textTer)",
+                                                               flexShrink: 0 }} />
+                <span title={r} style={{ overflowWrap: "anywhere", minWidth: 0 }}>{r}</span>
+              </div>
+            ))}
+            {extraRoots.map((r) => (
+              <div key={r} className="px-ghost-in" style={{ display: "flex", alignItems: "center", gap: SPACE[8],
+                                    fontFamily: MONO, fontSize: 10, color: "var(--text)" }}>
+                <FolderOpen size={12} weight="duotone" style={{ color: "var(--accent)",
+                                                               flexShrink: 0 }} />
+                <span title={r} style={{ flex: 1, overflowWrap: "anywhere", minWidth: 0 }}>{r}</span>
+                <button type="button" onClick={() => {
+                    const next = extraRoots.filter((x) => x !== r);
+                    setExtraRoots(next);
+                    apply({ extra_model_roots: next }, "folder removed");
+                  }}
+                  title="remove folder"
+                  style={{ background: "none", border: "none", color: "var(--textTer)",
+                           cursor: "pointer", padding: 2 }}>
+                  <X size={10} weight="bold" />
+                </button>
+              </div>
+            ))}
+          </>) : (<>
+            {/* two row ghosts stand in for the install root plus one added
+                folder - the real count is the user's own data, and the rows
+                are 12px mono lines either way */}
+            <Bar h={12} w="72%" />
+            <Bar h={12} w="55%" />
+          </>)}
+          <div style={{ display: "flex", gap: SPACE[6], alignItems: "center" }}>
+            <input style={{ ...inputStyle, fontFamily: MONO, fontSize: 10 }} value={newRoot}
+                   aria-label="Add a model folder"
+                   onChange={(e) => setNewRoot(e.target.value)}
+                   placeholder="add a folder, e.g. D:\models"
+                   onKeyDown={(e) => e.key === "Enter" && addRoot()} />
+            <Btn iconOnly title="Add folder" onClick={addRoot}
+                 icon={<Plus size={14} weight="bold" />}></Btn>
+          </div>
+          <Rows>
+          <Field label="Rescan">
+            <Btn size="sm" onClick={async () => {
+              setActivity("Rescanning folders…"); setNote(null); setBusy(true);
+              try {
+                await fetch("/api/settings/rescan", { method: "POST" });
+                setNote({ ok: true, text: "rescanning - watch the status row" });
+              } catch (e) { setNote({ ok: false, text: e.message }); }
+              setBusy(false);
+            }} disabled={busy}>Rescan</Btn>
+          </Field>
+          </Rows>
+        </Section>
+        </>)}
+
+        {tab === "video" && (<>
+        <GroupLabel>Defaults</GroupLabel>
+                <Rows>
+<Field label={<>Video engine <InfoTip text="The video composer starts here on first use. Later model choices are remembered in this browser." /></>}>
+          {videoCfg ? (
+            <SegmentedControl variant="pill" className="px-ghost-in" ariaLabel="Default video engine"
+              value={videoCfg.default_engine || ""}
+              onChange={(id) => {
+                setVideoCfg((v) => ({ ...(v || {}), default_engine: id }));
+                const label = id
+                  ? ((videoCfg.engines || []).find((e) => e.id === id)?.label || id)
+                  : "";
+                apply({ video: { default_engine: id } },
+                      id ? `${label} opens first` : "following the server's order");
+              }}
+              options={[
+                { v: "", label: "Auto" },
+                ...(videoCfg.engines || []).map((e) => ({
+                  v: e.id, label: e.label,
+                  disabled: e.available === false,
+                  title: e.available === false ? `${e.label}: assets missing` : undefined,
+                })),
+              ]} />
+          ) : (
+            /* the defect that started the brief: one AUTO segment becoming
+               LTX / Minimax and pulling the page down. The ghost is the
+               HEIGHT.rail capsule whatever the engine count turns out to be */
+            <SegGhost segments={3} />
+          )}
+        </Field>
+        <Field label={<>Video model <InfoTip text="The initial video model. The composer remembers later choices in this browser." /></>}>
+          {videoCfg ? (
+            <ScrollPicker className="px-ghost-in"
+              value={videoCfg.default_model || ""}
+              placeholder="first available"
+              emptyLabel="first available"
+              options={videoModelOptions.map((m) => ({
+                name: m.id, label: m.label,
+                badge: m.available === false ? "missing" : "",
+              }))}
+              onPick={(id) => {
+                setVideoCfg((v) => ({ ...(v || {}), default_model: id }));
+                const label = id
+                  ? (videoModelOptions.find((m) => m.id === id)?.label || id)
+                  : "";
+                apply({ video: { default_model: id } },
+                      id ? `${label} opens first` : "first available");
+              }} />
+          ) : (
+            <PickerGhost />
+          )}
+        </Field>
+        <Field label={<>After Animate <InfoTip text="Animate opens the video composer on the frame you picked. Once the clip is queued, or you remove that frame, the composer returns to your image setup. Video chosen from the composer bar stays put." /></>}>
+          <Switch className="px-ghost-in" label="Back to image" on={store.animateReturn}
+            title={store.animateReturn ? "Returns to the image setup once the clip is queued." : "Stays in video mode after the clip is queued."}
+            onChange={(on) => store.setAnimateReturn(on)} />
+        </Field>
+        <Field label={<>Dialogue format <InfoTip text="How spoken lines are written in H3 briefs. quotes is the default — (S1) says “…”, the MiniMax-H3 #76 form; it won the same-seed A/B with no opening blip and no cue read aloud. tags is MiniMax's trained (S1) says: <d>[English] …</d>, which some seeds open with a half-second of gibberish." /></>}>
+          {videoCfg ? (
+            <SegmentedControl variant="pill" className="px-ghost-in" ariaLabel="Dialogue format"
+              value={videoCfg.h3_dialogue_tags || "quotes"}
+              onChange={(id) => {
+                setVideoCfg((v) => ({ ...(v || {}), h3_dialogue_tags: id }));
+                apply({ video: { h3_dialogue_tags: id } },
+                      id === "quotes" ? "plain quotes applied" : "trained tags applied");
+              }}
+              options={[
+                { v: "tags", label: "Tags",
+                  title: "MiniMax's trained <d>[Language] …</d> form." },
+                { v: "quotes", label: "Quotes",
+                  title: "Plain quotes — the MiniMax-H3 #76 form; won the same-seed A/B." },
+              ]} />
+          ) : (
+            <SegGhost segments={2} />
+          )}
+        </Field>
+        </Rows>
+        <Section title="MiniMax H3 render defaults">
+        <Rows>
+          <Field label={<>H3 upscale <InfoTip text={videoCfg?.upscale_two_stage
+              ? "Doubles the canvas inside the render: half the steps at the chosen size, then H3 doubles its own latent and finishes the rest at 2×, on both the first-frame and the reference lane. About twice the render time. It cannot run on a finished clip. This sets the default; Animate can override it per clip."
+              : "Doubles the canvas by re-sampling H3’s latent inside the render, at roughly 3× the render time. It cannot run on a finished clip. This sets the default; Animate can override it per clip. Needs the Minimax H3 latent upscaler node pack (or the MMH3 pack) and its 659 MB weights."} /></>}>
+            {/* The MiniMax upscaler re-samples the render's own latent, so it
+                can only live on the render itself (9.31) - the per-clip row in
+                the Animate popup's fine-tune fold. This is the standing default
+                that row opens on, the same contract as Video model above. 10.0:
+                an on/off default is a pixal toggle, not a two-option pill. */}
+            {videoCfg ? (
+              <Switch className="px-ghost-in" label="H3 2× upscale"
+                on={videoCfg.upscale_2x}
+                disabled={!videoCfg.upscale_2x_available}
+                title={videoCfg.upscale_2x_available
+                  ? (videoCfg.upscale_two_stage
+                    ? "Twice the size, inside the render — about twice the render time."
+                    : "Twice the size, inside the render — roughly 3× the render time.")
+                  : "Needs the Minimax H3 latent upscaler node pack and its 659 MB weights."}
+                onChange={(on) => {
+                  setVideoCfg((v) => ({ ...(v || {}), upscale_2x: on }));
+                  apply({ video: { upscale_2x: on } },
+                        on ? "2× default applied" : "2× default off");
+                }} />
+            ) : (
+              <SwitchGhost />
+            )}
+          </Field>
+          <Field label={<>H3 resolution <InfoTip text="The canvas H3 renders at natively — detail comes from the model, not an upscaler. A bigger canvas re-frames the shot (composition can shift) and multiplies the render time: a 10 s Max clip is ~20 min on a 5090 and fills the card. H3 upscale stays the budget option — render small, then upscale. The composer sets resolution per model; this is its initial preference." /></>}>
+            {/* 9.55: same contract as Video model above - the standing default
+                the Animate popup's Resolution row opens on. The tier list rides
+                the settings payload (h3_resolutions); the inline fallback only
+                covers an out-of-date server. */}
+            {videoCfg ? (
+              <SegmentedControl variant="pill" className="px-ghost-in" ariaLabel="H3 resolution"
+                value={videoCfg.h3_resolution || "standard"}
+                onChange={(id) => {
+                  setVideoCfg((v) => ({ ...(v || {}), h3_resolution: id }));
+                  const label = ((videoCfg.h3_resolutions || [])
+                    .find((r) => r.id === id) || {}).label || id;
+                  apply({ video: { h3_resolution: id } },
+                        `${label} default applied`);
+                }}
+                options={(videoCfg.h3_resolutions || [
+                  { id: "standard", label: "Standard", mp: 1.0 },
+                  { id: "high", label: "High", mp: 1.8 },
+                  { id: "max", label: "Max", mp: 3.1 },
+                ]).map((r) => ({
+                  v: r.id, label: r.label,
+                  title: r.id === "standard"
+                    ? `${r.mp} MP — the fast default.`
+                    : `${r.mp} MP — ~${Math.round(r.mp)}x the render time.`,
+                }))} />
+            ) : (
+              <SegGhost segments={3} />
+            )}
+          </Field>
+        </Rows>
+        </Section>
+        <GroupLabel>Post processing</GroupLabel>
+        <Section title={<>Upscaler <InfoTip text="The upscale button on finished clips." /></>}>
+          {/* Two different things, not one five-step ladder. RTX Super
+              Resolution is NVIDIA's image-space filter and its Low..Ultra are
+              ITS quality tiers; LTX 2.5 re-renders the clip through the latent
+              upsampler and has no quality setting at all. Flattened into one
+              row they read as a single scale where "Ultra" and "LTX 2.5 2x"
+              are neighbours - and five segments is over DESIGN.md's
+              four-option cap either way. Engine first, then only what that
+              engine actually has to set. */}
+          {upscale ? (
+            <Rows>
+            <Field className="px-ghost-in" label="Video clips"
+                   hint={vidLtx
+                     ? "2× re-render: real new detail, heavier VRAM."
+                     : upscale.video_available
+                       ? undefined
+                       : "Install the Deno RTX VFX node pack."}>
+              <SegmentedControl variant="pill" ariaLabel="Video upscale engine"
+                value={vidLtx ? "ltx" : "vsr"}
+                onChange={(id) => {
+                  const m = id === "ltx" ? LTX25_VIDEO_MODE : lastVsr.current;
+                  setUpscale({ ...upscale, video_mode: m });
+                  apply({ upscale: { video_mode: m } }, "clip upscaler applied");
+                }}
+                options={[
+                  { v: "vsr", label: "RTX Super Resolution", Icon: NvidiaAccent,
+                    disabled: !upscale.video_available,
+                    title: upscale.video_available
+                      ? "NVIDIA RTX Super Resolution"
+                      : "RTX Super Resolution - install the Deno RTX VFX node pack" },
+                  { v: "ltx", label: "LTX 2.5", chip: "2×", Icon: LightricksMark,
+                    disabled: !upscale.ltx25_video_available,
+                    title: upscale.ltx25_video_available
+                      ? "Lightricks LTX 2.5, 2× re-render"
+                      : "LTX 2.5 2× - the weights are not installed" },
+                ]} />
+            </Field>
+            {!vidLtx && upscale.video_available && (
+              <Field className="px-ghost-in" label="Quality"
+                     hint={upscale.video_scale > 1
+                       ? `Upscaled ${upscale.video_scale}× with audio kept.`
+                       : "Same size, cleaned up. Audio kept."}>
+                <SegmentedControl variant="pill" ariaLabel="RTX Super Resolution quality"
+                  value={upscale.video_mode || lastVsr.current}
+                  onChange={(m) => {
+                    lastVsr.current = m;
+                    setUpscale({ ...upscale, video_mode: m });
+                    apply({ upscale: { video_mode: m } }, "clip quality applied");
+                  }}
+                  options={(upscale.video_modes || [])
+                    .filter((m) => !m.startsWith("LTX"))
+                    .map((m) => ({ v: m, label: m.replace("VSR ", "") }))} />
+              </Field>
+            )}
+            {/* 9.53: RIFE interpolation in the same finisher pass as VSR, so
+                fps + 2x land in one graph. The tip carries the whole story;
+                the control itself states the rate (tip XOR hint). */}
+            {!vidLtx && upscale.video_available && (
+              <Field className="px-ghost-in" label={<>Frame rate <InfoTip text="RIFE interpolation, in the same pass as the upscale. Doubles or more the frames, audio kept. Lips can ghost above 2×. LTX 2.5 ignores it — that mode re-renders at the clip's own rate." /></>}>
+                <SegmentedControl variant="pill" ariaLabel="Clip frame rate"
+                  value={String(upscale.video_fps || 0)}
+                  onChange={(id) => {
+                    const f = Number(id);
+                    setUpscale({ ...upscale, video_fps: f });
+                    apply({ upscale: { video_fps: f } },
+                          f ? `${f} fps applied` : "native rate applied");
+                  }}
+                  options={(upscale.video_fps_options || [0, 30, 48, 60])
+                    .map((f) => ({ v: String(f),
+                                   label: f ? String(f) : "Native" }))} />
+              </Field>
+            )}
+          </Rows>
+          ) : (
+            <Rows>
+            {/* the ghost is the default shape: engine row + quality row +
+                frame rate row (a stored LTX clip drops the two sub rows -
+                that one-time shrink is the stored setting correcting itself,
+                not a load reflow) */}
+            <Field label="Video clips">
+              <SegGhost segments={2} />
+            </Field>
+            <Field label="Quality">
+              <SegGhost segments={4} />
+            </Field>
+            <Field label="Frame rate">
+              <SegGhost segments={4} />
+            </Field>
+            </Rows>
+          )}
+        </Section>
+        </>)}
+
+        {tab === "image" && (<>
+        <GroupLabel>Image decoding</GroupLabel>
+        <Rows>
+          <Field label={<>Z-Image decoder <InfoTip text="Z-Image and Flux share a VAE, so sharper drop-in decoders exist. Applies to Z-Image renders only — the clear-anime profile keeps its own matched VAE either way." /></>}>
+          {vae ? (
+            <ScrollPicker className="px-ghost-in"
+              value={vae.zimage || ""}
+              placeholder="stock Z-Image VAE (recommended)"
+              emptyLabel="stock Z-Image VAE (recommended)"
+              options={(vae.installed || []).map((name) => ({ name, label: name }))}
+              onPick={(name) => {
+                setVae({ ...vae, zimage: name });
+                apply({ vae: { zimage: name } },
+                      name ? "decoder applied" : "stock decoder restored");
+              }} />
+          ) : (
+            <PickerGhost />
+          )}
+        </Field>
+        </Rows>
+        <Section title="Special decoder">
+        {/* One gate for the group: both rows land together or not at all. */}
+        {vae ? (
+        <Rows>
+          <Field className="px-ghost-in" label={<>Decoder <InfoTip text="Replaces the last step of a render, the VAE decode, with a drop-in decoder for the Wan 2.1 / Qwen-Image latent. The Wan 2.1 2× VAE (spacepxl) decodes twice the pixels straight from the sampler's latent — the decode is the upscale, one pass, nothing repainted. Needs the ComfyUI-VAE-Utils node pack. Off leaves every recipe on its own VAE." /></>}>
+            <Picker hug label="Special decoder"
+              value={vae.special || ""}
+              placeholder="Off"
+              options={[
+                { id: "", label: "Off" },
+                ...(vae.special_decoders || []).map((d) => ({
+                  id: d.id,
+                  label: d.label + (!d.file_installed ? " — VAE file missing"
+                                    : !d.available ? " — install ComfyUI-VAE-Utils" : ""),
+                })),
+              ]}
+              onChange={(id) => {
+                setVae({ ...vae, special: id });
+                apply({ vae: { special: id } },
+                      id ? "special decoder applied" : "stock decoders restored");
+              }} />
+          </Field>
+          <Field className="px-ghost-in" label={<>Force compatible models <InfoTip text="Every lane whose VAE lives in the Wan 2.1 / Qwen-Image latent — Qwen Image, the edit and identity lanes — decodes through the special decoder too, not only the Krea 2 still recipes. Anima is left out: the 2× decoder cannot read its latent." /></>}>
+            <Switch label="Force"
+              on={!!vae.special_force}
+              disabled={!vae.special}
+              onChange={(on) => {
+                setVae({ ...vae, special_force: on });
+                apply({ vae: { special_force: on } },
+                      on ? "forced on every compatible lane" : "Krea 2 stills only");
+              }} />
+          </Field>
+        </Rows>
+        ) : (
+        <Rows>
+          <Field label="Decoder"><PickerGhost /></Field>
+          <Field label="Force compatible models"><SwitchGhost /></Field>
+        </Rows>
+        )}
+        </Section>
+        <GroupLabel>Model defaults</GroupLabel>
+        <Section title={<>Edit model <InfoTip text="A painted mask routes the edit to the masked lane; no mask runs the whole-frame lane. Whole-frame releases differ in encoder node, not just weights — the graph switches on the filename, so any compatible generation works. Klein keeps skin texture and runs 4 steps; Qwen/FireRed are the Lightning-distilled lanes." /></>}>
+          {/* Two named lanes (9.29): whole frame runs when there is no mask,
+              masked area when a mask is painted. Until tonight the second one
+              was hard-pinned to KLEIN_MODEL and invisible here. The whole-frame
+              row lists both families (9.44): a Klein pick routes mask-less
+              edits to klein_edit, a Qwen pick to qwen_edit. */}
+          {/* 9.73: both lane picks are the shared Picker (lib/Picker.jsx), as
+              9.70 did for the chat brain - this panel's ScrollPicker predated
+              it, and two controls for one job is the defect. "recipe default"
+              was ScrollPicker's emptyLabel clear row; Picker has no such
+              concept, so it is a real option with id "" - value "" matches it
+              and the trigger reads "recipe default", the same meaning as
+              before. onChange keeps onPick's body: same state write, same
+              apply payload, same toast. */}
+          {editCfg ? (
+            <Rows>
+            <Field className="px-ghost-in"
+                   label={<>Whole frame <InfoTip text="An undistilled build runs ~20 steps and takes about five times longer." /></>}
+                   hint={`Runs instruction edits. ${(editCfg.installed || []).length + (editCfg.inpaint_installed || []).length} whole-frame, ${(editCfg.inpaint_installed || []).length} masked compatible installed.`}>
+              <Picker hug label="whole frame edit model"
+                value={editCfg.model || ""}
+                placeholder="recipe default"
+                options={[
+                  { id: "", label: "recipe default" },
+                  ...editLaneOptions(editCfg.installed, detectedGb, familyName("qwen_edit")),
+                  ...editLaneOptions(editCfg.inpaint_installed, detectedGb, familyName("klein")),
+                ]}
+                onChange={(name) => {
+                  setEditCfg({ ...editCfg, model: name });
+                  apply({ edit: { model: name } },
+                        name ? "edit model applied" : "recipe default restored");
+                }} />
+            </Field>
+            <Field className="px-ghost-in" label={<>Masked area <InfoTip text="Runs painted-mask edits. Klein resamples only the mask; Qwen Image 2.1 redraws the frame and Pixal puts every unpainted pixel back exactly. An undistilled build runs ~20 steps and takes about five times longer." /></>}>
+              <Picker hug label="masked area edit model"
+                value={editCfg.inpaint_model || ""}
+                placeholder="recipe default"
+                options={[
+                  { id: "", label: "recipe default" },
+                  // Qwen Image 2.1 paints masks too (guide + patch); grouped
+                  // by family only when both are there to tell apart.
+                  ...((editCfg.inpaint_qwen_installed || []).length
+                    ? [...editLaneOptions(editCfg.inpaint_installed, detectedGb, familyName("klein")),
+                       ...editLaneOptions(editCfg.inpaint_qwen_installed, detectedGb, familyName("qwen_edit"))]
+                    : editLaneOptions(editCfg.inpaint_installed, detectedGb)),
+                ]}
+                onChange={(name) => {
+                  setEditCfg({ ...editCfg, inpaint_model: name });
+                  apply({ edit: { inpaint_model: name } },
+                        name ? "masked edit model applied" : "recipe default restored");
+                }} />
+            </Field>
+            <Field className="px-ghost-in"
+                   label={<>Inpaint color match <InfoTip text="The inpainted region can come back desaturated; this matches it to the source before compositing (mkl 0.95)." /></>}>
+              <Switch label="Inpaint color match"
+                on={!!editCfg.inpaint_color_match}
+                onChange={(on) => {
+                  setEditCfg({ ...editCfg, inpaint_color_match: on });
+                  apply({ edit: { inpaint_color_match: on } },
+                        on ? "inpaint color match on" : "inpaint color match off");
+                }} />
+            </Field>
+          </Rows>
+          ) : (
+            <Rows>
+            {/* the ghost IS the control's own box: the HEIGHT.rail value pill
+                (PickerGhost), one per lane */}
+            <Field label="Whole frame"
+                   hint={<>Runs instruction edits. <ValueGhost w={128} /></>}>
+              <PickerGhost />
+            </Field>
+            <Field label="Masked area">
+              <PickerGhost />
+            </Field>
+            <Field label={<>Inpaint color match <InfoTip text="The inpainted region can come back desaturated; this matches it to the source before compositing." /></>}>
+              <SwitchGhost />
+            </Field>
+            </Rows>
+          )}
+        </Section>
+        <Section title={<>MiniMax H3 <InfoTip text="H3 has two lanes and they take different builds. Reference renders carry a character's photo into the scene; first/last-frame renders start from a frame. Automatic is the lane's only build, or the preferred one when several are on disk. A hybrid build appears in both rows because it carries both — and a pick whose file leaves the catalog runs Automatic until the file returns. The composer's selected video model still wins per clip; these rows answer every render that names no build." /></>}>
+          {/* 9.91: Settings owns which H3 build a lane renders with when
+              the render names none - the options payload and the sampler
+              read the one resolver, so they cannot name one build and load
+              another (three instances in one afternoon). The Automatic
+              option's label names what Automatic resolves to - the row
+              never hides the actual answer, which is the bug this exists
+              to end. No gloss and no hints on purpose: the panel's
+              visible-word budget (tests/test_settings_copy.py) sat at
+              149/150, so the lane facts live in the tip and the state
+              lives in the control values - a stale pick shows itself as
+              "missing, running Automatic" in its own row. */}
+          {h3Cfg ? (
+            <Rows>
+            <Field className="px-ghost-in" label="Reference model">
+              <Picker hug label="Reference model"
+                value={h3Cfg.ref_model || ""}
+                placeholder="Automatic"
+                options={h3LaneOptions(h3Cfg, "ref")}
+                onChange={(name) => {
+                  setH3Cfg({ ...h3Cfg, ref_model: name });
+                  apply({ h3: { ref_model: name } },
+                        name ? "reference model applied" : "back to automatic");
+                }} />
+            </Field>
+            <Field className="px-ghost-in" label="First/last-frame model">
+              <Picker hug label="First/last-frame model"
+                value={h3Cfg.fl_model || ""}
+                placeholder="Automatic"
+                options={h3LaneOptions(h3Cfg, "fl")}
+                onChange={(name) => {
+                  setH3Cfg({ ...h3Cfg, fl_model: name });
+                  apply({ h3: { fl_model: name } },
+                        name ? "first/last-frame model applied" : "back to automatic");
+                }} />
+            </Field>
+            {/* 9.94, seated here under MiniMax rather than under VRAM
+                optimizations. The two rows above answer WHICH BUILD and this
+                answers WHICH ENCODER, but all three answer the same
+                question - what an H3 render loads - and nobody hunting for
+                a MiniMax setting looks in a global VRAM list. Pickers, not
+                segmented rows, so the two-row rule in
+                tests/test_settings_tabs.py does not apply; the move is
+                word-neutral against the panel's 150-word budget. */}
+            <Field className="px-ghost-in" label={<>Text encoder <InfoTip text="The 32B encoder is the one MiniMax H3 was measured with. A 4B or 8B encoder with a ClipProj projection stands in for it: several GB freed and a faster render, and likeness is slightly less reliable with it. Automatic is the 32B. An option appears only when its encoder and its projection are both on disk; a pick whose files leave runs Automatic until they return." /></>}>
+              <Picker hug label="Text encoder"
+                value={h3Cfg.text_encoder || ""}
+                placeholder="Automatic"
+                options={h3EncoderOptions(h3Cfg)}
+                onChange={(id) => {
+                  setH3Cfg({ ...h3Cfg, text_encoder: id });
+                  apply({ h3: { text_encoder: id } },
+                        id ? "text encoder applied" : "back to automatic");
+                }} />
+            </Field>
+          </Rows>
+          ) : (
+            <Rows>
+            {/* the edit pickers' ghost shape: the HEIGHT.rail value pill
+                (PickerGhost), one per lane, so nothing below moves on land */}
+            <Field label="Reference model">
+              <PickerGhost />
+            </Field>
+            <Field label="First/last-frame model">
+              <PickerGhost />
+            </Field>
+            <Field label="Text encoder">
+              <PickerGhost />
+            </Field>
+            </Rows>
+          )}
+        </Section>
+        <GroupLabel>Post processing</GroupLabel>
+        {/* Global Finish controls live in the Render rail; availability stays here. */}
+        <Rows>
+          {stillCfg ? (
+            <>
+            <Field className="px-ghost-in" label={<span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><NvidiaAccent size={13} /> DLSS 5 <InfoTip text="Runs the finished still through NVIDIA's DLSS 5 neural re-render — relights materials and tames glare at the same resolution. Applied first, before shine removal and grain. Needs the ComfyUI-DLSS5-NR node pack plus a DLSS DLL you supply yourself — NVIDIA has not released it publicly, so Pixal can neither ship nor download it. Add DLL copies your own nvngx_dlssnr.dll (about 158 MB) into the node's runtime folder and verifies it by SHA-256 against the known 310.8.0.0 build; an unrecognized build is seated anyway and may not run." /></span>}
+                   hint={stillCfg.dlss5_available ? undefined
+                     : stillCfg.dlss5_node ? "Bring your own nvngx_dlssnr.dll · 158 MB"
+                     : "Install the ComfyUI-DLSS5-NR node pack"}>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                {stillCfg.dlss5_available && <Check aria-label="DLSS 5" size={SPACE[16]}
+                  style={{ color: "var(--textSec)" }} />}
+                {!stillCfg.dlss5_available && stillCfg.dlss5_node ? (
+                  <>
+                    <input ref={dllInputRef} type="file" accept=".dll" hidden
+                      onChange={(e) => {
+                        seatDll(e.target.files && e.target.files[0]);
+                        e.target.value = "";
+                      }} />
+                    <Btn size="sm" disabled={dllBusy}
+                      title="Copies your own nvngx_dlssnr.dll into the node's runtime folder, SHA-256 checked against the known 310.8.0.0 build."
+                      onClick={() => dllInputRef.current && dllInputRef.current.click()}>
+                      {dllBusy ? "Checking…" : "Add DLL"}
+                    </Btn>
+                  </>
+                ) : null}
+              </span>
+            </Field>
+            </>
+          ) : (
+            <>
+              <Field label={<span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><NvidiaAccent size={13} /> DLSS 5</span>}>
+                <SwitchGhost />
+              </Field>
+            </>
+          )}
+        </Rows>
+        <Section title={<>Upscaler <InfoTip text="Used by the upscale button on a finished render. Model is faithful and invents nothing. PiD repaints tile by tile and invents texture. VSR reconstructs detail in about five seconds. The model's own factor decides the size — a 4× model on a 1024-wide frame gives 4096." /></>}
+                 gloss={upscale ? (
+                   <span className="px-ghost-in">{`Model upscales; PiD repaints. ${(upscale.installed || []).length} installed.`}</span>
+                 ) : (
+                   <>Model upscales; PiD repaints. <ValueGhost w={56} /></>
+                 )}>
+          {upscale ? (
+            <Rows>
+              <Field className="px-ghost-in" label="Still frames"
+                     hint={(upscale.image_mode || "model") === "pid"
+                       ? "Invents texture; first use downloads it. " +
+                         "Non-commercial license."
+                       : (upscale.image_mode || "model") === "vsr"
+                         ? "Reconstructs detail; about five seconds."
+                         : upscale.pid_available === false
+                           ? "Install the ComfyUI-PiD node pack for PiD."
+                           : upscale.vsr_available === false
+                             ? "Install the Deno RTX VFX node pack."
+                             : undefined}>
+                <SegmentedControl variant="pill" ariaLabel="Image upscale mode"
+                  value={upscale.image_mode || "model"}
+                  onChange={(m) => {
+                    setUpscale({ ...upscale, image_mode: m });
+                    apply({ upscale: { image_mode: m } },
+                          m === "pid" ? "PiD upscaler applied"
+                            : m === "vsr" ? "VSR upscaler applied"
+                            : "model upscaler applied");
+                  }}
+                  options={[
+                    { v: "model", label: "Model" },
+                    { v: "pid", label: "PiD", chip: "4×", Icon: NvidiaAccent,
+                      disabled: upscale.pid_available === false,
+                      title: upscale.pid_available === false
+                        ? "install the ComfyUI-PiD node pack" : undefined },
+                    { v: "vsr", label: "VSR", Icon: NvidiaAccent,
+                      disabled: upscale.vsr_available === false,
+                      title: upscale.vsr_available === false
+                        ? "install the Deno RTX VFX node pack" : undefined },
+                  ]} />
+              </Field>
+              {/* PiD and VSR never read image_model - build_upscale_image
+                  returns before it does - so offering an ESRGAN pick in
+                  those modes is a control that does nothing. */}
+              {(upscale.image_mode || "model") === "model" && (
+              <Field className="px-ghost-in" label="Upscale model">
+              <ScrollPicker
+                value={upscale.image_model || ""}
+                placeholder="choose local upscale model…"
+                emptyLabel="no upscaler"
+                options={(upscale.installed || []).map((item) => ({
+                  name: item.name, label: item.short || item.name,
+                  group: item.group,
+                  badge: item.scale_hint ? `${item.scale_hint}×` : "",
+                }))}
+                onPick={(name) => {
+                  setUpscale({ ...upscale, image_model: name });
+                  apply({ upscale: { image_model: name } },
+                        name ? "upscaler applied" : "upscaler cleared");
+                }} />
+              </Field>
+              )}
+              {/* VSR's own tier (9.79) - the same four the clip lane offers,
+                  stored under its own key so a still preference never drags
+                  the clip setting around. */}
+              {(upscale.image_mode || "model") === "vsr" && (
+              <Field className="px-ghost-in" label="Quality">
+                <SegmentedControl variant="pill" ariaLabel="VSR quality"
+                  value={upscale.image_vsr_mode || "VSR Ultra"}
+                  onChange={(m) => {
+                    setUpscale({ ...upscale, image_vsr_mode: m });
+                    apply({ upscale: { image_vsr_mode: m } },
+                          "still quality applied");
+                  }}
+                  options={(upscale.vsr_tiers || []).map((m) => ({ v: m, label: m.replace("VSR ", "") }))} />
+              </Field>
+              )}
+            </Rows>
+          ) : (
+            <Rows>
+              {/* the ghost is the default shape: mode row + the model list
+                  under it (a stored PiD mode drops the picker - that
+                  one-time shrink is the stored setting correcting itself,
+                  not a load reflow) */}
+              <Field label="Still frames">
+                <SegGhost segments={3} />
+              </Field>
+              <Field label="Upscale model">
+                <PickerGhost />
+              </Field>
+            </Rows>
+          )}
+        </Section>
+
+        {/* Titled for the CHOICE, and in the term the thing actually has.
+            "PiD finish" over a control reading "VAE" said the section was
+            PiD while the setting said it was off, and "finish" was a word
+            invented for a step the pipeline calls a VAE decode; the proper
+            term wins. The hint had the mirror fault: it described the 4x snap
+            whichever way the control was set, so the state that needed
+            explaining and the state that did not got the same sentence. */}
+        <Rows>
+          <Field label={<>VAE decode <InfoTip text="Identity Edit only — no other recipe reads this. Every render ends by decoding the sampler's latent into pixels; normally that is the Krea 2 VAE picked under Models, at the canvas you picked. PiD hands that last step to NVIDIA's pixel-diffusion decoder instead, which repaints the latent at 4× in a 4-step pass — so the canvas first snaps to a preset it accepts, and a 2:3 comes back 2688×4032. The identity photo still encodes through the real VAE either way; only the decode changes." /></>}
+                 hint={pidCfg?.identity_finish
+                   ? "Experimental: canvas snaps to 1024-class presets, returns 4×."
+                   : "VAE decode at your canvas."}>
+            {pidCfg ? (
+              <SegmentedControl variant="pill" className="px-ghost-in" ariaLabel="VAE decode"
+                value={!!pidCfg.identity_finish}
+                onChange={(on) => {
+                  setPidCfg({ ...pidCfg, identity_finish: on });
+                  apply({ pid: { identity_finish: on } },
+                        on ? "PiD decode applied" : "VAE decode restored");
+                }}
+                options={[
+                  { v: false, label: "VAE" },
+                  { v: true, label: "PiD", chip: "4×", Icon: NvidiaAccent,
+                    disabled: pidCfg.decode_available === false,
+                    title: pidCfg.decode_available === false
+                      ? "install the ComfyUI-PiD node pack" : undefined },
+                ]} />
+            ) : (
+              <SegGhost segments={2} />
+            )}
+          </Field>
+        </Rows>
+        </>)}
+
+        {tab === "models" && (<>
+        {/* 9.30 — the library. Read-only on purpose: it is the surface that
+            finally shows the user what they own and what each thing can and
+            cannot do here; the choosing stays on the medium tabs. */}
+        <GroupLabel>What you own</GroupLabel>
+        <div className="px-library-summary">
+          {[{ count: lib.length, label: "Models" }, { count: libLoras.length, label: "LoRAs" },
+            { count: unprofiled, label: "Without a profile" }].map((item) => (
+            <div key={item.label}><strong>{store.options ? item.count : <ValueGhost w={36} />}</strong>
+              <span>{item.label}{item.label === "Without a profile" && <InfoTip text="A profile identifies a model's family and compatible recipes. LoRAs without one are skipped at render time." />}</span>
+            </div>
+          ))}
+        </div>
+        <GroupLabel>Model families <InfoTip text="A family is an architecture, not a brand. Builds in a family share compatible recipes. A model larger than the card offloads to system memory and runs more slowly; size is advisory, never a block." /></GroupLabel>
+          {store.options ? (
+            <div className="px-library-families px-ghost-in">
+              {familyGroups.map((g) => (
+                g.rows ? <LibraryFamily key={g.key} title={g.key === "other" ? "Other" : familyName(g.key)}
+                    count={g.rows.length} size={g.size} lanes={g.lanes}
+                    open={!!libraryOpen[g.key]}
+                    onToggle={() => setLibraryOpen((state) => ({ ...state, [g.key]: !state[g.key] }))}
+                    onSearchReveal={() => setLibraryOpen((state) => ({ ...state, [g.key]: true }))}>
+                      {g.assetProfiles.map((profile) => <ModelAssetSettings key={profile} family
+                        profile={profile} visible={!!libraryOpen[g.key]}
+                        title={({ klein: "Klein 9B defaults", klein4b: "Klein 4B defaults",
+                          ltx25: "LTX 2.5 defaults", qwen21: "Qwen Image 2.1 defaults",
+                          qwen_image: "Qwen Image 1.x defaults" })[profile] || "Family defaults"}
+                        options={vae.model_assets.profiles[profile]}
+                        familyPreferences={cfg?.model_family_settings || {}}
+                        onSave={async (fields) => {
+                          const ok = await apply({ model_family_settings: { [profile]: fields } });
+                          if (ok) {
+                            setCfg((current) => ({ ...current, model_family_settings:
+                              mergeModelPreferences(current.model_family_settings || {}, profile, fields) }));
+                            store.loadOptions();
+                          }
+                          return ok;
+                        }}
+                        onDownloaded={refreshModelAssets} />)}
+                      {g.rows.map((rel) => (
+                        <LibraryRow key={rel} rel={rel} name={g.names[rel]}
+                          meta={libMeta[rel] || {}} detectedGb={detectedGb} sharedLanes={g.lanes}>
+                          {vae?.model_assets?.models[rel] && <ModelAssetSettings
+                            model={rel} profile={vae.model_assets.models[rel]}
+                            options={vae.model_assets.profiles[vae.model_assets.models[rel]]}
+                            preferences={cfg?.model_settings || {}}
+                            familyPreferences={cfg?.model_family_settings || {}}
+                            onSave={async (fields) => {
+                              const ok = await apply({ model_settings: { [rel]: fields } });
+                              if (ok) {
+                                setCfg((current) => ({ ...current, model_settings:
+                                  mergeModelPreferences(current.model_settings || {}, rel, fields) }));
+                                store.loadOptions();
+                              }
+                              return ok;
+                            }} />}
+                        </LibraryRow>
+                      ))}
+                </LibraryFamily> : <div className="px-library-absent" key={g.key}>
+                  <span>{familyName(g.key)}</span><span>Not installed</span>
+                </div>
+              ))}
+              {libGroups.length === 0 && (
+                <div style={{ fontSize: TYPE.label, color: "var(--textTer)" }}>
+                  No models found in your model folders.
+                </div>
+              )}
+            </div>
+          ) : (
+            /* one row ghost - the list's height is the user's own data, so
+               no ghost can match it; one HEIGHT.row line is the smallest
+               honest hold (same call as the brain tab's model list) */
+            <Bar h={HEIGHT.row} />
+          )}
+        </>)}
+
+        {tab === "brain" && (<>
+        <GroupLabel>Chat brain</GroupLabel>
+        <Section>
+          {/* API | Local swaps the whole panel below it — a control that
+              changes what else is on the screen is navigation, so it wears
+              the same tab strip as the top-level settings nav, not a pill
+              row. The value controls stay segmented controls.
+              It is the FIRST thing under the break now, and it carries the
+              tip for whichever source is live. A second heading between the break
+              and the strip only said the same word twice. */}
+          {cfg ? (
+            <TabStrip className="px-ghost-in" ariaLabel="Chat brain source"
+              info={mode === "local"
+                ? "Runs the model on this PC — Pixal starts and stops it for you, and nothing leaves the machine."
+                : "Talks to an OpenAI-compatible endpoint you name. The key and the address stay in this install's config."}
+              tabs={[{ id: "api", label: "API" }, { id: "local", label: "Local" }]}
+              value={mode}
+              onChange={(m) => {
+                if (m === mode) return;
+                setMode(m);
+                if (m === "local") {
+                  if (cfg) setCfg({ ...cfg, llm: { ...cfg.llm, base_url: LOCAL_URL, model: "local" } });
+                  apply({ llm: { base_url: LOCAL_URL, model: "local", local_model: localModel } },
+                        localModel ? "local brain on" : "local brain on - pick a model below");
+                } else {
+                  applyApi();
+                }
+              }} />
+          ) : (
+            /* the strip's ghost: same text-tab line, same hairline under
+               it - which tab is lit is the stored brain's call, so no tab
+               may be lit before it lands */
+            <div aria-hidden="true" style={{ display: "flex", gap: SPACE[16],
+              padding: `${SPACE[6]}px 0 ${SPACE[8]}px`,
+              borderBottom: "1px solid var(--border)" }}>
+              <Bar w={30} h={15} />
+              <Bar w={40} h={15} />
+            </div>
+          )}
+          {mode === "local" ? (<>
+            {/* 9.70: the chat-brain pick is the shared Picker (lib/Picker.jsx,
+                the composer sampler card's dropdown) - this panel's bespoke
+                row list predated it, and two controls for one job is the
+                defect. id = the gguf path the row posted; the VISION / NSFW
+                chips ride the description so the filter still finds them. */}
+            {!cfg ? (
+              /* the ghost IS the control's own box: the HEIGHT.rail value
+                 pill (PickerGhost), labelled so the search still finds it */
+              <Rows>
+                <Field label="Model">
+                  <PickerGhost />
+                </Field>
+              </Rows>
+            ) : (localList.length ? (
+              <Rows>
+                <Field className="px-ghost-in" label="Model"
+                  hint="Best creative results: Qwen3.5 9B VL · HauhauCS Q4.">
+                  <Picker hug label="Local brain model" value={localModel}
+                  placeholder="pick a model…"
+                  options={localList.map((m) => ({
+                    id: m.path,
+                    label: m.title || m.name,
+                    description: [m.recommended && "Recommended", m.vision && "VISION", m.nsfw && "NSFW",
+                                  m.quant, m.size_gb].filter(Boolean).join(" · "),
+                  }))}
+                  onChange={(id) => {
+                    setLocalModel(id);
+                    apply({ llm: { base_url: LOCAL_URL, model: "local",
+                                   local_model: id } },
+                          "model applied - loads on your next message");
+                  }} />
+              </Field>
+              </Rows>
+            ) : (
+              <div className="px-ghost-in" style={{ fontSize: TYPE.label, color: "var(--textTer)" }}>
+                no .gguf chat models found in your model folders
+              </div>
+            ))}
+            {/* A stored value, not navigation — stays a segmented control. With
+                "brain runs on" below that is two segment rows in this panel,
+                the cap; a third would mean the grouping is wrong. */}
+                          <Rows>
+            <Field label={<>Between replies <InfoTip text="Keeping the model loaded means instant replies, but it holds a few GB of VRAM next to your renders. It steps aside when a render needs the room. Unloading frees the card; the next reply waits for a reload." /></>}>
+              {cfg ? (
+                <SegmentedControl variant="pill" className="px-ghost-in" ariaLabel="memory policy" value={localKeep}
+                  onChange={(keep) => {
+                    setLocalKeep(keep);
+                    apply({ llm: { local_keep: keep } },
+                          keep ? "model stays loaded - fast replies"
+                               : "will unload after each reply - frees VRAM for renders");
+                  }}
+                  options={[{ v: true, label: "Keep loaded" },
+                            { v: false, label: "Unload" }]} />
+              ) : (
+                <SegGhost segments={2} />
+              )}
+            </Field>
+            <Field label={<>Brain runs on <InfoTip text="GPU replies fast but holds VRAM next to the render; CPU chat is slow but frees the card for rendering." /></>}>
+              {cfg ? (
+                <SegmentedControl variant="pill" className="px-ghost-in" ariaLabel="brain runs on" value={localGpu}
+                  onChange={(v) => {
+                    setLocalGpu(v);
+                    apply({ llm: { local_gpu_layers: v } },
+                          v === 0 ? "brain runs on CPU from its next load"
+                                  : "brain runs on GPU from its next load");
+                  }}
+                  options={[
+                    { v: -1, label: "GPU" },
+                    { v: 0, label: "CPU" },
+                  ]} />
+              ) : (
+                <SegGhost segments={2} />
+              )}
+            </Field>
+            </Rows>
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 5,
+                          fontSize: TYPE.label, color: "var(--textTer)", lineHeight: 1.5 }}>
+              <LockKey size={11} weight="duotone" style={{ flexShrink: 0, marginTop: 4 }} />
+              Runs entirely on this PC — nothing leaves the machine.
+            </div>
+          </>) : (<>
+            {/* The quick chips are one-press actions (they prefill the two
+                fields below), so they wear Btn — a chosen segment and a
+                pressable button must never share one shape, and these hold
+                no state of their own. */}
+            <div style={{ display: "flex", gap: SPACE[6] }}>
+              {QUICK_APIS.map((q) => (
+                <Btn size="sm" key={q.label} onClick={() => {
+                  setBaseUrl(q.url);
+                  if (q.model) setModel(q.model);
+                  applyApi(q.url, q.model || model);
+                }}>{q.label}</Btn>
+              ))}
+            </div>
+            <Rows>
+            <Field label="Endpoint">
+            <input style={inputStyle} value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)}
+                   aria-label="API endpoint"
+                   autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
+                   onBlur={() => apiDirty && applyApi()}
+                   onKeyDown={(e) => e.key === "Enter" && apiDirty && applyApi()}
+                   placeholder="server address (e.g. https://api.deepseek.com/v1)" />
+            </Field>
+            <Field label="Model name">
+            <input style={inputStyle} value={model} onChange={(e) => setModel(e.target.value)}
+                   aria-label="API model name"
+                   autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
+                   onBlur={() => apiDirty && applyApi()}
+                   onKeyDown={(e) => e.key === "Enter" && apiDirty && applyApi()}
+                   placeholder="model name (e.g. deepseek-chat)" />
+            </Field>
+            <Field label="API key">
+            <div style={{ position: "relative" }}>
+              <input style={{ ...inputStyle, paddingRight: 40 }}
+                     aria-label="API key"
+                     type={showKey ? "text" : "password"} value={apiKey}
+                     autoComplete="off" autoCorrect="off" autoCapitalize="off"
+                     spellCheck={false}
+                     onChange={(e) => setApiKey(e.target.value)}
+                     onBlur={() => {
+                       const k = apiKey.trim();
+                       if (!k) return;
+                       apply({ llm: { api_key: k } }, "key saved");
+                       setApiKey("");
+                       if (cfg) setCfg({ ...cfg, llm: { ...cfg.llm, key_set: true,
+                                                        key_tail: k.slice(-4) } });
+                     }}
+                     placeholder={cfg && cfg.llm.key_set
+                       ? `API key saved (ends …${cfg.llm.key_tail}) - blank keeps it`
+                       : "API key (sk-…)"} />
+              <button type="button" onClick={() => setShowKey(!showKey)}
+                      onMouseDown={(e) => e.preventDefault()}
+                      aria-label={showKey ? "Hide API key" : "Show API key"} aria-pressed={showKey}
+                      title={showKey ? "hide key" : "show key"}
+                      style={{
+                        position: "absolute", right: 6, top: "50%",
+                        transform: "translateY(-50%)", width: HEIGHT.rail, height: HEIGHT.rail,
+                        display: "inline-flex", alignItems: "center", justifyContent: "center",
+                        background: "none", border: "none", color: "var(--textTer)",
+                        cursor: "pointer",
+                      }}>
+                {showKey ? <EyeSlash size={14} weight="duotone" /> : <Eye size={14} weight="duotone" />}
+              </button>
+            </div>
+            </Field>
+            </Rows>
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 5,
+                          fontSize: TYPE.label, color: "var(--textTer)", lineHeight: 1.5 }}>
+              <LockKey size={11} weight="duotone" style={{ flexShrink: 0, marginTop: 4 }} />
+              Only your provider sees the key — never the PNG metadata.
+            </div>
+          </>)}
+          <Rows>
+            <Field label="Connection">
+            <Btn size="sm" onClick={test} disabled={busy}>Test</Btn>
+          </Field>
+          </Rows>
+        </Section>
+
+        <Rows>
+          <Field label="Create instructions"
+                 hint="Shapes Create mode replies and captions. Chat mode sends none.">
+            <div style={{ display: "flex", flexWrap: "wrap", gap: SPACE[8] }}>
+              <Btn size="sm" onClick={openSystemPrompt} disabled={!cfg || busy}>System prompt</Btn>
+              <Btn size="sm" disabled={!cfg || busy} onClick={() => apply(
+                { llm: { chat_system_prompt: null } }, "Default system prompt restored")}>Reset to default</Btn>
+            </div>
+          </Field>
+        </Rows>
+
+        {/* 9.60: whose rulebook the writer runs. Its own row, not one inside
+            Chat brain - the families subline is live data (the families
+            carrying an official file), so it rides the row's hint slot,
+            ghosted until cfg lands. 10.0: an on/off default is a pixal
+            toggle, not a two-option pill. */}
+        {!(mode === "local" && localList.find((m) => m.path === localModel)?.creative_handoff) && <Rows>
+          <Field label={<>Official prompting <InfoTip text="Writes scenes the way the model's makers recommend — Krea 2's own expansion prompt on Krea 2 recipes. A family with no official file is unchanged either way. Off uses Pixal's photo-craft rules." /></>}
+                 hint={officialGloss}>
+            {cfg ? (
+              <Switch className="px-ghost-in" label="Official prompting"
+                on={officialPrompting}
+                onChange={(on) => {
+                  setOfficialPrompting(on);
+                  apply({ llm: { official_prompting: on } },
+                        on ? "writes with the model makers' own prompt"
+                           : "writes with Pixal's photo-craft rules");
+                }} />
+            ) : (
+              <SwitchGhost />
+            )}
+          </Field>
+        </Rows>}
+
+        <GroupLabel>Vision</GroupLabel>
+        {/* This section used to read "Image reviewer" over the ComfyUI picker
+            with no mention of the brain, so it looked like the picked model
+            was doing the reviewing. It is not: brain_vl_read gets first
+            refusal on BOTH the review button and the motion director's look,
+            and this picker is only reached when the brain cannot see. The
+            heretic brain can never appear IN this list - the list
+            is ComfyUI VLM checkpoints, the brain is a llama.cpp gguf - so the
+            title and gloss have to carry the fact instead. They read from
+            critic.brain, which is the projector-on-disk-and-not-demoted
+            truth, NOT the filename-regex VISION chip in the brain picker. */}
+        <Rows>
+          <Field label={<>{criticBrain?.sighted ? "Fallback reviewer" : "Image reviewer"} <InfoTip text="The chat brain reviews directly whenever it has working eyes; this ComfyUI model only runs when it does not. Bigger models read hands and text better; first use takes ~30s to warm up." /></>}
+                 hint={!criticBrain?.local
+                   ? "Suggests fixes for what you made."
+                   : criticBrain.sighted
+                     ? "Only when the chat brain can’t see."
+                     : `The chat brain can’t see — ${criticBrain.why}.`}>
+          {cfg ? (
+            <ScrollPicker className="px-ghost-in" required
+              value={criticModel}
+              placeholder="choose a reviewer model…"
+              options={criticInstalled.map((m) => ({
+                name: m.name || m, label: m.name || m,
+                badge: m.nsfw ? "NSFW" : "",
+              }))}
+              onPick={(nm) => {
+                if (!nm) return;
+                setCriticModel(nm);
+                apply({ critic: { model: nm } }, "reviewer applied");
+              }} />
+          ) : (
+            <PickerGhost />
+          )}
+        </Field>
+        </Rows>
+        </>)}
+
+        {tab === "about" && (
+        /* The credits card. Centered hero composition — wordmark, the human
+           behind it, the beer, the shoulders it stands on. Deliberately the
+           one screenshot-friendly view in settings. */
+        <div style={{
+          display: "flex", flexDirection: "column", alignItems: "center",
+          textAlign: "center", gap: SPACE[16], padding: `${SPACE[12]}px 0`,
+        }}>
+          {/* The real lockup, not the wordmark retyped in Syne. Its ink is
+              vertically centred inside the viewBox, so alignItems:center lines
+              the version up against it with no magic offset - baseline would
+              not work here at all, an SVG has none. */}
+          <div style={{ display: "flex", alignItems: "center", gap: SPACE[10] }}>
+            <Lockup height={52} />
+            <span style={{ fontFamily: MONO, fontSize: TYPE.ui,
+                           fontVariantNumeric: "tabular-nums",
+                           color: "var(--textTer)" }}>
+              {cfg?.pixal_version || "—"}
+            </span>
+            {cfg?.pixal_channel && (
+              <span style={{
+                fontFamily: FONT, fontSize: 9, fontWeight: W.nav,
+                letterSpacing: "0.09em", textTransform: "uppercase",
+                color: "var(--textTer)", border: "1px solid var(--border)",
+                borderRadius: RADIUS.pill, padding: "3px 8px", lineHeight: 1.3,
+              }}>{cfg.pixal_channel}</span>
+            )}
+          </div>
+
+          {/* Reserve the update slot while loading or showing a result. An
+              unavailable check has no content, so remove its slot and gaps. */}
+          {(!upd || upd.ok) && (
+          <div style={{ minHeight: 32, display: "flex", flexDirection: "column",
+                        alignItems: "center", justifyContent: "center",
+                        gap: SPACE[6] }}>
+            {upd ? (
+              <div className="px-ghost-in" style={{ display: "flex",
+                flexDirection: "column", alignItems: "center", gap: SPACE[6] }}>
+                {upd?.ok && !upd.update && (
+                  <span style={{ fontSize: TYPE.label, color: "var(--textMut)" }}>
+                    Up to date{upd.latest ? ` — ${upd.latest} is the latest release` : ""}
+                  </span>
+                )}
+                {upd?.ok && upd.update && (
+                  <>
+                    <span style={{ fontSize: TYPE.label, color: "var(--textSec)" }}>
+                      Pixal {upd.latest} is out
+                    </span>
+                    <a href={upd.url} target="_blank" rel="noreferrer"
+                       style={{
+                         display: "inline-flex", alignItems: "center", gap: SPACE[6],
+                         height: 32, padding: `0 ${SPACE[12]}px`,
+                         borderRadius: RADIUS.pill, border: "1px solid var(--border)",
+                         background: "var(--bg2)", color: "var(--textSec)",
+                         textDecoration: "none", fontFamily: FONT, fontSize: TYPE.ui,
+                         transition: `border-color ${MOTION.hover}, color ${MOTION.hover}`,
+                       }}
+                       onMouseEnter={(e) => {
+                         e.currentTarget.style.color = "var(--text)";
+                         e.currentTarget.style.borderColor = "var(--borderHov)";
+                       }}
+                       onMouseLeave={(e) => {
+                         e.currentTarget.style.color = "var(--textSec)";
+                         e.currentTarget.style.borderColor = "var(--border)";
+                       }}>
+                      Get Pixal {upd.latest}
+                      <ArrowSquareOut size={13} weight="duotone" />
+                    </a>
+                    {/* The reassurance IS the feature — visible, never a tip. */}
+                    <span style={{ fontSize: TYPE.label, color: "var(--textTer)",
+                                   lineHeight: 1.5, maxWidth: 320 }}>
+                      Updating replaces only Pixal's own modules — your recipes, characters, styles, settings and history stay untouched.
+                    </span>
+                  </>
+                )}
+              </div>
+            ) : (
+              <Bar w={150} h={11} />
+            )}
+          </div>
+          )}
+          <div style={{ fontSize: TYPE.body, color: "var(--textSec)",
+                        lineHeight: 1.5, maxWidth: 300 }}>
+            Chat with your GPU. Images and video on your own ComfyUI —
+            no graphs, no node soup.
+          </div>
+
+          <div style={{ width: "100%", borderTop: "1px solid var(--border)" }} />
+
+          <div style={{ display: "flex", flexDirection: "column",
+                        alignItems: "center", gap: SPACE[8] }}>
+            <span style={{ fontSize: TYPE.body, fontWeight: W.heading,
+                           color: "var(--text)" }}>
+              Developed by Jesse
+            </span>
+            <span style={{ fontSize: TYPE.label, color: "var(--textTer)",
+                           lineHeight: 1.5 }}>
+              Questions? Looking for dev or design?
+            </span>
+            <a href="mailto:hello@getpixal.com"
+               style={{
+                 display: "inline-flex", alignItems: "center", gap: SPACE[6],
+                 height: 32, padding: `0 ${SPACE[12]}px`, borderRadius: RADIUS.pill,
+                 border: "1px solid var(--border)", background: "var(--bg2)",
+                 color: "var(--textSec)", textDecoration: "none",
+                 fontFamily: FONT, fontSize: TYPE.ui,
+                 transition: `border-color ${MOTION.hover}, color ${MOTION.hover}`,
+               }}
+               onMouseEnter={(e) => {
+                 e.currentTarget.style.color = "var(--text)";
+                 e.currentTarget.style.borderColor = "var(--borderHov)";
+               }}
+               onMouseLeave={(e) => {
+                 e.currentTarget.style.color = "var(--textSec)";
+                 e.currentTarget.style.borderColor = "var(--border)";
+               }}>
+              <Envelope size={13} weight="duotone" />
+              hello@getpixal.com
+            </a>
+            {BEER_URL && (
+              /* Fixed gold + dark ink in BOTH themes (like GLASS) — the beer
+                 button is the one loud thing on this card, by design. */
+              <a href={BEER_URL} target="_blank" rel="noreferrer"
+                 style={{
+                   display: "inline-flex", alignItems: "center", gap: SPACE[8],
+                   height: 40, padding: `0 ${SPACE[20]}px`, marginTop: SPACE[4],
+                   borderRadius: RADIUS.pill, background: "#FFDD00",
+                   color: "#1A1200", textDecoration: "none",
+                   fontFamily: FONT, fontSize: TYPE.body, fontWeight: W.heading,
+                   transition: `transform ${MOTION.press}`,
+                 }}
+                 onMouseEnter={(e) => {
+                   e.currentTarget.style.transform = "translateY(-1px)";
+                 }}
+                 onMouseLeave={(e) => {
+                   e.currentTarget.style.transform = "translateY(0)";
+                 }}>
+                🍺 Buy me a beer
+              </a>
+            )}
+          </div>
+
+          <div style={{ width: "100%", borderTop: "1px solid var(--border)" }} />
+
+          <div style={{ display: "flex", flexDirection: "column",
+                        alignItems: "center", gap: SPACE[12] }}>
+            <span style={{ fontSize: 9, letterSpacing: "0.12em",
+                           textTransform: "uppercase", color: "var(--textMut)",
+                           fontFamily: FONT, fontWeight: W.nav }}>
+              thank you for supporting open source
+            </span>
+            <div style={{ display: "flex", alignItems: "flex-start", gap: SPACE[24] }}>
+              <Supporter label="NVIDIA" Mark={NvidiaMark}
+                href="https://huggingface.co/nvidia/PiD"
+                title="PiD pixel-diffusion upscaling · RTX video super resolution" />
+              <Supporter label="LTX" Mark={LightricksMark}
+                href="https://www.lightricks.com"
+                title="Lightricks LTX-Video — the fast animate engine" />
+              <Supporter label="MiniMax" Mark={MiniMaxMark}
+                href="https://www.minimax.io"
+                title="MiniMax Hailuo H3 — video with native audio" />
+            </div>
+            <span style={{ fontSize: 9, color: "var(--textMut)", lineHeight: 1.5 }}>
+              Marks are trademarks of their respective owners.
+            </span>
+          </div>
+
+          <div style={{ width: "100%", borderTop: "1px solid var(--border)" }} />
+
+          {/* The foundation gets its own card, not a slot in the supporter
+              row — Pixal exists because ComfyUI does. Hover turns the maze
+              its own brand chartreuse. */}
+          <Supporter label="" title="comfy.org" Mark={ComfyWordmark}
+            href="https://www.comfy.org" />
+          <div style={{ fontSize: TYPE.label, color: "var(--textTer)",
+                        lineHeight: 1.6, maxWidth: 320, marginTop: -SPACE[8] }}>
+            Thank you to the ComfyUI team for building such an amazing
+            community of workflow samurais and node builders around the
+            open-source model world. Every render here runs on it.
+          </div>
+        </div>
+        )}
+    </>
+  );
+
+  const panel = <SettingsWorkspace pages={tabs.map((item) => ({ ...item, content: page(item.id) }))}
+    requestedTarget={store.settingsTarget} onTargetShown={() => store.clearSettingsTarget()}
+    onShowTour={() => { onClose(); store.showTour(); }}
+    tab={shownTab} onTab={pickTab} onClose={onClose} query={query} onQuery={setQuery}
+    searchRef={searchRef} bodyRef={settingsBodyRef} note={note} busy={busy || network.busy}
+    activity={network.busy ? "Checking network sharing…" : activity} loaded={!!cfg} />;
+
+  return (
+    <>
+      <SkeletonStyle />
+      <OverlayMotionStyle />
+      {/* The CARD owns the shape (overflow hidden); the SCROLL lives on an
+          inner region inset by margin, so the scrollbar rides an inner edge
+          and never cuts through the rounded corners. */}
+      {docked ? (
+        // Docked: a sibling of the content surface — same card language, no
+        // scrim, non-modal, so the theme toggle previews against live chat.
+        <div className="px-settings" style={{
+          width: "100%", height: "100%",
+          position: "relative",
+          background: renderBusy ? "var(--surfaceSolid)" : "var(--surface)",
+          border: "1px solid var(--border)",
+          borderRadius: RADIUS.surface,
+          backdropFilter: renderBusy ? "none" : "blur(18px)",
+          WebkitBackdropFilter: renderBusy ? "none" : "blur(18px)",
+          display: "flex", flexDirection: "column", overflow: "hidden",
+        }}>{panel}</div>
+      ) : (
+        // Non-docked is the same scrim-plus-fixed-card pattern every modal
+        // uses, so it goes through the shared shell — centred={false}
+        // because these are positioned panels, not centred boxes.
+        <ModalShell onClose={onClose} z={OVERLAY.panel} scrim="rgba(0,0,0,0.45)"
+          // HEIGHT, not maxHeight, on both shapes. With a cap alone the
+          // card sizes to its CONTENT, so every tab change resized it -
+          // and both shapes are anchored from the BOTTOM, so the whole
+          // panel jumped on the way to the tab you were aiming at.
+          // The docked shape never had this because it is height:100%
+          // of its lane; these two hold one height the same way, and
+          // the inner region (flex:1, minHeight:0, overflowY) absorbs
+          // the difference exactly as it already does when docked.
+          centred={false} boxStyle={phone ? {
+            // Phone: a bottom sheet - full width, hugging the safe-area edge.
+            left: 8, right: 8,
+            bottom: "calc(8px + env(safe-area-inset-bottom))", height: "82dvh",
+            background: renderBusy ? "var(--surfaceSolid)" : "var(--surface)",
+            backdropFilter: renderBusy ? "none" : "blur(18px)",
+            WebkitBackdropFilter: renderBusy ? "none" : "blur(18px)",
+            border: "1px solid var(--borderHov)",
+            borderRadius: 20, boxShadow: SHADOW.xl,
+            display: "flex", flexDirection: "column", overflow: "hidden",
+          } : {
+            // Fallback (narrow viewports): buds off the rail's settings button.
+            left: 84, bottom: 16, width: SETTINGS.defaultWidth, maxWidth: "calc(100vw - 100px)", height: "90vh",
+            background: renderBusy ? "var(--surfaceSolid)" : "var(--surface)",
+            backdropFilter: renderBusy ? "none" : "blur(18px)",
+            WebkitBackdropFilter: renderBusy ? "none" : "blur(18px)",
+            border: "1px solid var(--borderHov)",
+            borderRadius: 20, boxShadow: SHADOW.xl,
+            display: "flex", flexDirection: "column", overflow: "hidden",
+          }}>
+          <div className="px-settings" style={{ display: "flex", flexDirection: "column", minHeight: 0, height: "100%" }}>{panel}</div>
+        </ModalShell>
+      )}
+    </>
+  );
+};

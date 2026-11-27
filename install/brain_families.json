@@ -1,0 +1,265 @@
+{
+  "_note": [
+    "The chat brain family table. One row per family, top to bottom, first match wins.",
+    "server.py reads it for the picker label, the vision projector gate and the inline-tools shim; pixal_brain_server.py reads it to pick the llama_cpp chat handler at spawn. Adding a brain family is a row here, not code.",
+    "match: substrings of the lowercased .gguf filename. A nested list means every item must appear (qwen3 AND vl). The filename, not the GGUF metadata: metadata names the BASE model, so an abliterated finetune reports upstream's name.",
+    "label: the picker's family name; the parameter count and the variant are appended from the filename.",
+    "vision: the projector handler the launcher wires when an *mmproj*.gguf sits in the file's own folder - qwen3.5, qwen3-vl or gemma - or null for a family this runtime cannot give eyes.",
+    "chat_format: the llama_cpp prompt format for a file that carries no chat template (vicuna, llama-2, chatml ...), or null to let llama_cpp read the file's own template.",
+    "inline_tools: true when the prompt format cannot carry a structured tools payload; the tool contract is inlined into the system text and the roles flattened instead, or the brain never learns generate() exists.",
+    "creative_handoff: true selects the shared native-conversation caption path for enhanced still Create and Show idea, without the legacy tool director.",
+    "scene_direction: optional model guidance keyed by render family for Create prompt writing. Chat uses its editable system prompt; Show me uses a shared compiler for the selected render family.",
+    "stop: optional turn-boundary strings for models that otherwise continue by inventing the next user or assistant message.",
+    "notes: what was learned about the family, and when. --n_ctx is clamped to every file's own trained context length regardless of family."
+  ],
+  "variants": [
+    {
+      "match": "josiefied",
+      "label": "Josiefied"
+    },
+    {
+      "match": "heretic",
+      "label": "Heretic"
+    },
+    {
+      "match": "hauhau",
+      "label": "HauhauCS"
+    },
+    {
+      "match": "huihui",
+      "label": "Huihui"
+    },
+    {
+      "match": "abliterated",
+      "label": "Abliterated"
+    },
+    {
+      "match": "uncensored",
+      "label": "Uncensored"
+    },
+    {
+      "match": "blue-orchid",
+      "label": "Uncensored"
+    },
+    {
+      "match": "qiming-gemma-3-socratic",
+      "label": "Uncensored"
+    },
+    {
+      "match": "stheno",
+      "label": "Uncensored"
+    },
+    {
+      "match": "snowstorm",
+      "label": "Uncensored"
+    }
+  ],
+  "families": [
+    {
+      "id": "blue-orchid",
+      "match": ["blue-orchid"],
+      "label": "Blue Orchid",
+      "vision": null,
+      "chat_format": "alpaca",
+      "inline_tools": true,
+      "stop": ["\n### Instruction", "\n### Input", "\n### Response"],
+      "scene_direction": {
+        "krea2": "Krea 2 prompt structure: develop the idea into ONE cohesive visual paragraph, with no fixed word or sentence quota. A sparse one- or two-sentence request delegates missing visual choices: invent concrete details to build a complete scene, not a paraphrase. Preserve the core subjects, action, medium, established identity and explicit constraints. First describe the subject, appearance and action; for people include visible facial features, expression, hair, body type, pose and coordinated clothing, preserving any agreed coverage or lack of clothing. Then develop the setting and spatial relationships, composition and viewpoint, and finally plausible light direction, palette and medium. For photography, choose believable surroundings, natural interactions and distinctive lived-in details that support the activity. Keep each subject's details together. Preserve the richness of an already developed idea and apply the user's latest corrections; small edits change only what was asked. Describe one still frame. Exclude backstory, dialogue, thoughts, filler, headings, lists and commentary. Use unlettered surfaces instead of inventing signage or logos; include readable text only when requested, spelled exactly in quotes. Return the required JSON or tool call with only this paragraph in scene."
+      },
+      "notes": "nakodanei's Blue-Orchid-2x7b Q4_K_M GGUF has no chat template. The author supports Alpaca as well as LimaRP; explicitly select Alpaca instead of llama.cpp's Llama-2 fallback. 8192 native context, two experts; tools must be inlined."
+    },
+    {
+      "id": "stheno",
+      "match": ["stheno"],
+      "label": "Stheno",
+      "vision": null,
+      "chat_format": null,
+      "inline_tools": true,
+      "notes": "Sao10K L3-8B-Stheno-v3.2 uses the Llama-3-Instruct template. Its template has no tools section, so Create's tool contract is inlined; Chat's structured render handoff uses JSON grammar. The GGUF supplies the template and trained context limit."
+    },
+    {
+      "id": "qwen3.5",
+      "match": [
+        "qwen3.5",
+        "qwen3_5"
+      ],
+      "label": "Qwen3.5",
+      "creative_handoff": true,
+      "vision": "qwen3.5",
+      "chat_format": null,
+      "inline_tools": false,
+      "notes": "Native XML tool calls (<function=...>), normalised in server.py. Vision through Qwen35ChatHandler with thinking off, reached by rebinding the qwen2.5-vl dispatch slot. HauhauCS's abliterations ship a matching mmproj beside the quants. The 9B HauhauCS Aggressive Q4_K_M is Pixal's recommended Chat/Create brain after the 2026-09-10 creative tests; the installer catalog owns the exact default files."
+    },
+    {
+      "id": "ministral-3",
+      "match": [
+        "ministral-3"
+      ],
+      "label": "Ministral 3",
+      "vision": null,
+      "chat_format": null,
+      "inline_tools": false,
+      "notes": "Text-only in this runtime; template and tool calls come from the file."
+    },
+    {
+      "id": "qwen3-vl",
+      "match": [
+        "qwen3-vl",
+        "qwen3vl",
+        [
+          "qwen3",
+          "vl"
+        ]
+      ],
+      "label": "Qwen3",
+      "vision": "qwen3-vl",
+      "chat_format": null,
+      "inline_tools": false,
+      "notes": "The former default brain (4B heretic), retained as a smaller alternative. This llama_cpp defines Qwen3VLChatHandler but never dispatches it, so the launcher rebinds the qwen2.5-vl slot; borrowing the 2.5 handler returns EMPTY replies, not an error (2026-08-18). image_min_tokens 1024 - the default 432 under-resolves faces and small text. The 2026-09-07 preference for this 4B build was superseded by the 2026-09-10 creative tests with Qwen3.5 9B HauhauCS Q4_K_M."
+    },
+    {
+      "id": "qwen3",
+      "match": [
+        "qwen3"
+      ],
+      "label": "Qwen3",
+      "vision": null,
+      "chat_format": null,
+      "inline_tools": false,
+      "notes": "Text Qwen3 (Josiefied and friends); template and JSON tool calls come from the file."
+    },
+    {
+      "id": "qwen",
+      "match": [
+        "qwen"
+      ],
+      "label": "Qwen",
+      "vision": null,
+      "chat_format": null,
+      "inline_tools": false,
+      "notes": "Any other Qwen."
+    },
+    {
+      "id": "qiming-gemma-3",
+      "match": ["qiming-gemma-3"],
+      "label": "QiMing Gemma 3",
+      "vision": "gemma",
+      "chat_format": null,
+      "inline_tools": true,
+      "notes": "QiMing-Gemma-3-Socratic-4b Q8_0 and its matching Q8_0 projector loaded through Gemma3ChatHandler on 2026-09-09. Live Chat and Create handoffs both completed renders. Keep the finetune name visible in the picker."
+    },
+    {
+      "id": "gemma-3",
+      "match": [
+        "gemma-3",
+        "gemma3"
+      ],
+      "label": "Gemma 3",
+      "vision": "gemma",
+      "chat_format": null,
+      "inline_tools": true,
+      "notes": "Gemma 3's template has no tools section (2026-08-18): the contract is inlined. The installed runtime dispatches gemma3 directly in server/model.py, outside the chat-format registry. QiMing 4B with its projector passed live chat and render checks on 2026-09-09."
+    },
+    {
+      "id": "gemma",
+      "match": [
+        "gemma"
+      ],
+      "label": "Gemma",
+      "vision": "gemma",
+      "chat_format": null,
+      "inline_tools": true,
+      "notes": "Older Gemma; the same template shape as Gemma 3."
+    },
+    {
+      "id": "joycaption",
+      "match": [
+        "joycaption"
+      ],
+      "label": "JoyCaption",
+      "vision": null,
+      "chat_format": null,
+      "inline_tools": false,
+      "notes": "A llava-family captioner. The image reviewer runs it through ComfyUI; it is listed here only so the picker names it."
+    },
+    {
+      "id": "z-image",
+      "match": [
+        "z-image",
+        "zimage"
+      ],
+      "label": "Z-Image",
+      "vision": null,
+      "chat_format": null,
+      "inline_tools": false,
+      "notes": "Files named for Z-Image that the picker's scan finds under text_encoders; labelled so the list says what they are."
+    },
+    {
+      "id": "deepseek",
+      "match": [
+        "deepseek"
+      ],
+      "label": "DeepSeek",
+      "vision": null,
+      "chat_format": null,
+      "inline_tools": false,
+      "notes": "Text-only; template from the file."
+    },
+    {
+      "id": "mistral",
+      "match": [
+        "mistral"
+      ],
+      "label": "Mistral",
+      "vision": null,
+      "chat_format": null,
+      "inline_tools": false,
+      "notes": "Text-only; template from the file."
+    },
+    {
+      "id": "wizardlm",
+      "match": [
+        "wizardlm"
+      ],
+      "label": "WizardLM",
+      "vision": null,
+      "chat_format": "vicuna",
+      "inline_tools": true,
+      "notes": "TheBloke's WizardLM 1.0 Uncensored Llama-2 13B, Q5_K_M (2026-09-07). No chat template in the GGUF, 4096 context, no tool training. Trained on the Vicuna 1.1 prompt (USER: ... ASSISTANT:); llama_cpp's llama-2 fallback would render only user/assistant/system and drop the tools and every tool result silently. Expect weaker generate() discipline than the Qwen brains."
+    },
+    {
+      "id": "vicuna",
+      "match": [
+        "vicuna"
+      ],
+      "label": "Vicuna",
+      "vision": null,
+      "chat_format": "vicuna",
+      "inline_tools": true,
+      "notes": "Vicuna 1.1 prompt, no template in the file (2026-09-07)."
+    },
+    {
+      "id": "llama-2",
+      "match": [
+        "llama-2",
+        "llama2"
+      ],
+      "label": "Llama 2",
+      "vision": null,
+      "chat_format": null,
+      "inline_tools": true,
+      "notes": "Llama-2-chat files carry no template; llama_cpp's own [INST] fallback is the right prompt for them, but it cannot carry tools (2026-09-07)."
+    },
+    {
+      "id": "llama",
+      "match": [
+        "llama"
+      ],
+      "label": "Llama",
+      "vision": null,
+      "chat_format": null,
+      "inline_tools": false,
+      "notes": "Llama 3 and later carry a template with tools."
+    }
+  ]
+}
