@@ -61,7 +61,7 @@ Every image here was rendered on one home PC with Pixal.
 | | |
 |---|---|
 | **Make images** | Describe a scene in chat. Pixal writes a model-ready prompt, picks a recipe for Realism, Anime or Fantasy, and renders it. |
-| **Edit with words** | Say what to change, like "make her top red". Whole-frame edits, painted-mask edits and canvas extends, each one keeping what you didn't ask to change. |
+| **Edit with words** | Say what to change, like "make his coat molten lava". Whole-frame edits, painted-mask edits and canvas extends, each one keeping what you didn't ask to change. |
 | **Bring stills to life** | Turn any finished picture into a 5, 10 or 15 second clip with MiniMax H3, sound included. |
 | **Voices, music and sound effects** | Voice lines, songs, instrumentals and effects, all from one composer. See [AUDIO.md](AUDIO.md). |
 | **Keep a character** | Save a face once and keep that person across new scenes. |
@@ -70,14 +70,19 @@ Every image here was rendered on one home PC with Pixal.
 
 ### Edit with words
 
+Three plain-English edits in a row, each one building on the last. The captions are the exact
+instructions Pixal was given.
+
 <table>
   <tr>
-    <td width="25%" align="center"><img src="media/edit-0-base.webp" alt="Original"><br><sub>original</sub></td>
-    <td width="25%" align="center"><img src="media/edit-1-red.webp" alt="Red top"><br><sub><code>make her top red and a tube top</code></sub></td>
-    <td width="25%" align="center"><img src="media/edit-2-earrings.webp" alt="Earrings"><br><sub>then earrings added</sub></td>
-    <td width="25%" align="center"><img src="media/edit-3-castle.webp" alt="New place"><br><sub>or a whole new place</sub></td>
+    <td width="25%" align="center" valign="top"><img src="media/fire-0-base.webp" alt="Ice cave original"><br><sub><b>start</b><br>a showcase render</sub></td>
+    <td width="25%" align="center" valign="top"><img src="media/fire-1-lava.webp" alt="Lava coat"><br><sub><b>1</b><br><code>Make his puffer coat molten lava, glowing orange with dark cracked crust.</code></sub></td>
+    <td width="25%" align="center" valign="top"><img src="media/fire-2-melt.webp" alt="Cave melting"><br><sub><b>2</b><br><code>Melt the ice cave around him: the snow turns to steam and puddles of glowing water.</code></sub></td>
+    <td width="25%" align="center" valign="top"><img src="media/fire-3-dragon.webp" alt="Iron dragon"><br><sub><b>3</b><br><code>Add a small black iron dragon perched on his right shoulder, breathing a thin stream of fire.</code></sub></td>
   </tr>
 </table>
+
+<sub>Qwen Image Edit, about 35 seconds per edit on an RTX 5090.</sub>
 
 ### Stills that move
 
